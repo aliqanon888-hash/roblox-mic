@@ -11,9 +11,10 @@ app.use(express.json());
 let codes = {};
 let users = {};
 let levels = {};
+let activeCalls = {}; // { userId: targetUserId }
 
 app.post('/roblox', (req, res) => {
-  const { action, code, userId, username, players, muted } = req.body;
+  const { action, code, userId, username, players, muted, targetId } = req.body;
   if (action === 'register') {
     if (users[userId]) delete codes[users[userId]];
     codes[code] = { userId, username, socketId: null, pos: { x: 0, y: 0, z: 0 } };
@@ -21,7 +22,21 @@ app.post('/roblox', (req, res) => {
     levels[userId] = 0;
     return res.json({ status: 'ok' });
   }
+  if (action === 'call-start') {
+    activeCalls[userId] = targetId;
+    activeCalls[targetId] = userId;
+    return res.json({ status: 'ok' });
+  }
+  if (action === 'call-end') {
+    const other = activeCalls[userId];
+    delete activeCalls[userId];
+    if (other) delete activeCalls[other];
+    return res.json({ status: 'ok' });
+  }
   if (action === 'leave') {
+    const other = activeCalls[userId];
+    delete activeCalls[userId];
+    if (other) delete activeCalls[other];
     const c = users[userId];
     if (c && codes[c]) {
       if (codes[c].socketId) io.to(codes[c].socketId).emit('force-disconnect');
@@ -42,7 +57,7 @@ app.post('/roblox', (req, res) => {
       const c = users[p.userId];
       if (c && codes[c]) codes[c].pos = p.pos;
     });
-    io.emit('positions', codes);
+    io.emit('positions', { codes, activeCalls });
     let connectedUsers = {};
     for (let uId in users) {
       const c = users[uId];
@@ -81,8 +96,8 @@ const htmlPage = `<!DOCTYPE html>
   <button id="joinBtn">تشغيل المايك والاتصال</button>
   <div id="status">في انتظار إدخال الكود...</div>
   <div id="nearbyBox">
-    <h3>👥 اللاعبون القريبون منك</h3>
-    <div id="nearbyList">لا يوجد لاعبون قريبون منك حالياً...</div>
+    <h3>👥 اللاعبون القريبون أو المتصلون بك</h3>
+    <div id="nearbyList">لا يوجد أحد حالياً...</div>
   </div>
   <div id="audioContainer"></div>
   <script src="/socket.io/socket.io.js"></script>
@@ -212,7 +227,7 @@ const htmlPage = `<!DOCTYPE html>
       return pc;
     }
 
-    socket.on('positions', (allCodes) => {
+    socket.on('positions', ({ codes: allCodes, activeCalls }) => {
       const me = allCodes[myCode];
       if (!me) {
         Object.values(gainNodes).forEach(g => g.gain.value = 0);
@@ -226,6 +241,7 @@ const htmlPage = `<!DOCTYPE html>
         const other = allCodes[c];
         if (!other.socketId) continue;
 
+        const isOnCallWithMe = (activeCalls && activeCalls[me.userId] === other.userId);
         const dx = me.pos.x - other.pos.x;
         const dy = me.pos.y - other.pos.y;
         const dz = me.pos.z - other.pos.z;
@@ -234,13 +250,15 @@ const htmlPage = `<!DOCTYPE html>
         if (userVolumes[other.userId] === undefined) userVolumes[other.userId] = 1.0;
 
         if (gainNodes[other.socketId]) {
-          const distFactor = dist >= MAX_DIST ? 0 : Math.max(0, 1 - (dist / MAX_DIST));
+          // إذا في مكالمة جوال معي يشتغل الصوت 100% مهما كانت المسافة
+          const distFactor = isOnCallWithMe ? 1.0 : (dist >= MAX_DIST ? 0 : Math.max(0, 1 - (dist / MAX_DIST)));
           gainNodes[other.socketId].gain.value = distFactor * userVolumes[other.userId];
         }
 
-        if (dist < MAX_DIST) {
+        if (dist < MAX_DIST || isOnCallWithMe) {
           currentNearbyIds.add(other.userId);
           let row = document.getElementById('row-' + other.userId);
+          const statusTxt = isOnCallWithMe ? '📞 في مكالمة جوال' : ('يبعد ' + Math.round(dist) + 'm');
           if (!row) {
             row = document.createElement('div');
             row.className = 'player-row';
@@ -253,7 +271,7 @@ const htmlPage = `<!DOCTYPE html>
             const distSpan = document.createElement('span');
             distSpan.className = 'player-dist';
             distSpan.id = 'dist-' + other.userId;
-            distSpan.textContent = 'يبعد ' + Math.round(dist) + 'm';
+            distSpan.textContent = statusTxt;
             nameDiv.appendChild(distSpan);
 
             const ctrlDiv = document.createElement('div');
@@ -283,7 +301,7 @@ const htmlPage = `<!DOCTYPE html>
             listDiv.appendChild(row);
           } else {
             const distEl = document.getElementById('dist-' + other.userId);
-            if (distEl) distEl.textContent = 'يبعد ' + Math.round(dist) + 'm';
+            if (distEl) distEl.textContent = statusTxt;
           }
         }
       }
@@ -302,7 +320,7 @@ const htmlPage = `<!DOCTYPE html>
           emptyMsg.id = 'emptyMsg';
           emptyMsg.style.color = '#888';
           emptyMsg.style.fontSize = '13px';
-          emptyMsg.textContent = 'لا يوجد لاعبون قريبون منك حالياً...';
+          emptyMsg.textContent = 'لا يوجد أحد قريب أو متصل بك حالياً...';
           listDiv.appendChild(emptyMsg);
         }
       } else if (emptyMsg) {
