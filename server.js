@@ -40,7 +40,6 @@ app.post('/roblox', (req, res) => {
       }
     });
     io.emit('positions', codes);
-    // إرسال مستوى صوت كل لاعب لروبلوكس
     return res.json({ status: 'ok', levels: levels });
   }
 
@@ -68,6 +67,7 @@ app.get('/', (req, res) => {
   <input id="codeInput" placeholder="مثال: A1B2C3" /><br>
   <button onclick="connectMic()">تشغيل المايك والاتصال</button>
   <div id="status">في انتظار إدخال الكود...</div>
+  <div id="audioContainer"></div>
 
   <script src="/socket.io/socket.io.js"></script>
   <script>
@@ -77,7 +77,7 @@ app.get('/', (req, res) => {
     let peers = {};
     let audios = {};
     let isMuted = false;
-    const MAX_DIST = 45;
+    const MAX_DIST = 50;
 
     async function connectMic() {
       myCode = document.getElementById('codeInput').value.trim().toUpperCase();
@@ -92,7 +92,6 @@ app.get('/', (req, res) => {
       }
     }
 
-    // قياس ارتفاع الصوت لإرساله فوق رأس اللاعب
     function startAudioAnalyzer(stream) {
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       const source = audioCtx.createMediaStreamSource(stream);
@@ -156,18 +155,22 @@ app.get('/', (req, res) => {
     });
 
     function createPeer(targetId) {
-      const stunUrl = 'stun:' + 'https://google.com';
-      const pc = new RTCPeerConnection({ iceServers: [{ urls: stunUrl }] });
+      const serverAddr = 'stun.l.' + 'google.com:19302';
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:' + serverAddr }] });
       peers[targetId] = pc;
-      localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+      if (localStream) {
+        localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+      }
       pc.onicecandidate = e => { if (e.candidate) socket.emit('signal', { to: targetId, signal: e.candidate }); };
       pc.ontrack = e => {
         if (!audios[targetId]) {
           const audio = document.createElement('audio');
           audio.srcObject = e.streams[0];
           audio.autoplay = true;
+          audio.playsInline = true;
           audios[targetId] = audio;
-          document.body.appendChild(audio);
+          document.getElementById('audioContainer').appendChild(audio);
+          audio.play().catch(err => console.log(err));
         }
       };
       return pc;
