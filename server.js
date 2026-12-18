@@ -14,7 +14,6 @@ let levels = {};
 
 app.post('/roblox', (req, res) => {
   const { action, code, userId, username, players, muted } = req.body;
-
   if (action === 'register') {
     if (users[userId]) delete codes[users[userId]];
     codes[code] = { userId, username, socketId: null, pos: { x: 0, y: 0, z: 0 } };
@@ -22,7 +21,6 @@ app.post('/roblox', (req, res) => {
     levels[userId] = 0;
     return res.json({ status: 'ok' });
   }
-
   if (action === 'leave') {
     const c = users[userId];
     if (c && codes[c]) {
@@ -33,23 +31,18 @@ app.post('/roblox', (req, res) => {
     delete levels[userId];
     return res.json({ status: 'ok' });
   }
-
   if (action === 'mute') {
     const c = users[userId];
-    if (c && codes[c] && codes[c].socketId) {
-      io.to(codes[c].socketId).emit('set-mute', muted);
-    }
+    if (c && codes[c] && codes[c].socketId) io.to(codes[c].socketId).emit('set-mute', muted);
     if (muted) levels[userId] = 0;
     return res.json({ status: 'ok' });
   }
-
   if (action === 'update' && players) {
     players.forEach(p => {
       const c = users[p.userId];
       if (c && codes[c]) codes[c].pos = p.pos;
     });
     io.emit('positions', codes);
-
     let connectedUsers = {};
     for (let uId in users) {
       const c = users[uId];
@@ -57,7 +50,6 @@ app.post('/roblox', (req, res) => {
     }
     return res.json({ status: 'ok', levels: levels, connected: connectedUsers });
   }
-
   res.json({ status: 'unknown' });
 });
 
@@ -86,13 +78,14 @@ const htmlPage = `<!DOCTYPE html>
   <h2>🎙️ المايك الخارجي للعبة</h2>
   <p>أدخل الكود الذي ظهر لك داخل روبلوكس:</p>
   <input type="text" id="codeInput" placeholder="مثال: A1B2C3" /><br>
-  <button onclick="connectMic()">تشغيل المايك والاتصال</button>
+  <button id="joinBtn">تشغيل المايك والاتصال</button>
   <div id="status">في انتظار إدخال الكود...</div>
   <div id="nearbyBox">
     <h3>👥 اللاعبون القريبون منك</h3>
     <div id="nearbyList">لا يوجد لاعبون قريبون منك حالياً...</div>
   </div>
-  <div id="audioContainer"></div>  <script src="/socket.io/socket.io.js"></script>
+  <div id="audioContainer"></div>
+  <script src="/socket.io/socket.io.js"></script>
   <script>
     const socket = io();
     let myCode = "";
@@ -105,7 +98,7 @@ const htmlPage = `<!DOCTYPE html>
     let audioContext;
     const MAX_DIST = 50;
 
-    async function connectMic() {
+    document.getElementById('joinBtn').addEventListener('click', async () => {
       myCode = document.getElementById('codeInput').value.trim().toUpperCase();
       if (!myCode) return alert("اكتب الكود أولاً!");
       try {
@@ -117,7 +110,7 @@ const htmlPage = `<!DOCTYPE html>
       } catch (e) {
         alert("لازم تسمح للمتصفح باستخدام المايكروفون!");
       }
-    }
+    });
 
     function startAudioAnalyzer(stream) {
       const source = audioContext.createMediaStreamSource(stream);
@@ -219,12 +212,6 @@ const htmlPage = `<!DOCTYPE html>
       return pc;
     }
 
-    function setCustomVol(userId, val) {
-      userVolumes[userId] = parseFloat(val);
-      const label = document.getElementById('pct-' + userId);
-      if (label) label.innerText = Math.round(val * 100) + '%';
-    }
-
     socket.on('positions', (allCodes) => {
       const me = allCodes[myCode];
       if (!me) {
@@ -258,12 +245,45 @@ const htmlPage = `<!DOCTYPE html>
             row = document.createElement('div');
             row.className = 'player-row';
             row.id = 'row-' + other.userId;
-            const currentPct = Math.round(userVolumes[other.userId] * 100);
-            row.innerHTML = '<div class="player-name">@' + other.username + '<span class="player-dist" id="dist-' + other.userId + '">يبعد ' + Math.round(dist) + 'm</span></div><div class="vol-control"><input type="range" min="0" max="2" step="0.1" value="' + userVolumes[other.userId] + '" oninput="setCustomVol(\'' + other.userId + '\', this.value)"><span class="vol-pct" id="pct-' + other.userId + '">' + currentPct + '%</span></div>';
+
+            const nameDiv = document.createElement('div');
+            nameDiv.className = 'player-name';
+            nameDiv.textContent = '@' + other.username;
+
+            const distSpan = document.createElement('span');
+            distSpan.className = 'player-dist';
+            distSpan.id = 'dist-' + other.userId;
+            distSpan.textContent = 'يبعد ' + Math.round(dist) + 'm';
+            nameDiv.appendChild(distSpan);
+
+            const ctrlDiv = document.createElement('div');
+            ctrlDiv.className = 'vol-control';
+
+            const slider = document.createElement('input');
+            slider.type = 'range';
+            slider.min = '0';
+            slider.max = '2';
+            slider.step = '0.1';
+            slider.value = userVolumes[other.userId];
+
+            const pctSpan = document.createElement('span');
+            pctSpan.className = 'vol-pct';
+            pctSpan.id = 'pct-' + other.userId;
+            pctSpan.textContent = Math.round(userVolumes[other.userId] * 100) + '%';
+
+            slider.addEventListener('input', () => {
+              userVolumes[other.userId] = parseFloat(slider.value);
+              pctSpan.textContent = Math.round(slider.value * 100) + '%';
+            });
+
+            ctrlDiv.appendChild(slider);
+            ctrlDiv.appendChild(pctSpan);
+            row.appendChild(nameDiv);
+            row.appendChild(ctrlDiv);
             listDiv.appendChild(row);
           } else {
             const distEl = document.getElementById('dist-' + other.userId);
-            if (distEl) distEl.innerText = 'يبعد ' + Math.round(dist) + 'm';
+            if (distEl) distEl.textContent = 'يبعد ' + Math.round(dist) + 'm';
           }
         }
       }
@@ -282,7 +302,7 @@ const htmlPage = `<!DOCTYPE html>
           emptyMsg.id = 'emptyMsg';
           emptyMsg.style.color = '#888';
           emptyMsg.style.fontSize = '13px';
-          emptyMsg.innerText = 'لا يوجد لاعبون قريبون منك حالياً...';
+          emptyMsg.textContent = 'لا يوجد لاعبون قريبون منك حالياً...';
           listDiv.appendChild(emptyMsg);
         }
       } else if (emptyMsg) {
@@ -303,19 +323,9 @@ io.on('connection', (socket) => {
     socket.userId = codes[code].userId;
     socket.emit('joined');
   });
-
-  socket.on('voice-level', (lvl) => {
-    if (socket.userId) levels[socket.userId] = lvl;
-  });
-
-  socket.on('ready-for-peers', () => {
-    socket.broadcast.emit('user-joined', socket.id);
-  });
-
-  socket.on('signal', (data) => {
-    io.to(data.to).emit('signal', { from: socket.id, signal: data.signal });
-  });
-
+  socket.on('voice-level', (lvl) => { if (socket.userId) levels[socket.userId] = lvl; });
+  socket.on('ready-for-peers', () => socket.broadcast.emit('user-joined', socket.id));
+  socket.on('signal', (data) => io.to(data.to).emit('signal', { from: socket.id, signal: data.signal }));
   socket.on('disconnect', () => {
     if (socket.code && codes[socket.code]) codes[socket.code].socketId = null;
     if (socket.userId) levels[socket.userId] = 0;
@@ -324,4 +334,3 @@ io.on('connection', (socket) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, '0.0.0.0', () => console.log('Server running on port ' + PORT));
-
