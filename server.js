@@ -40,7 +40,16 @@ app.post('/roblox', (req, res) => {
       }
     });
     io.emit('positions', codes);
-    return res.json({ status: 'ok', levels: levels });
+
+    let connectedUsers = {};
+    for (let uId in users) {
+      const c = users[uId];
+      if (c && codes[c] && codes[c].socketId) {
+        connectedUsers[uId] = true;
+      }
+    }
+
+    return res.json({ status: 'ok', levels: levels, connected: connectedUsers });
   }
 
   res.json({ status: 'unknown' });
@@ -55,18 +64,33 @@ app.get('/', (req, res) => {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>مايك روبلوكس الخارجي</title>
 <style>
-  body { font-family: sans-serif; background: #121212; color: white; text-align: center; padding: 30px; }
-  input { padding: 12px; font-size: 18px; border-radius: 8px; border: none; text-align: center; width: 220px; text-transform: uppercase; }
+  body { font-family: sans-serif; background: #121212; color: white; text-align: center; padding: 20px; }
+  input[type="text"] { padding: 12px; font-size: 18px; border-radius: 8px; border: none; text-align: center; width: 220px; text-transform: uppercase; }
   button { padding: 12px 24px; font-size: 18px; border-radius: 8px; border: none; background: #00b06f; color: white; cursor: pointer; margin-top: 10px; font-weight: bold; }
-  #status { margin-top: 20px; font-size: 16px; color: #aaa; }
+  #status { margin-top: 15px; font-size: 15px; color: #aaa; }
+  
+  #nearbyBox { max-width: 420px; margin: 25px auto 0; background: #1e1e1e; border-radius: 12px; padding: 15px; display: none; }
+  #nearbyBox h3 { margin: 0 0 12px; font-size: 16px; color: #00ff88; border-bottom: 1px solid #333; padding-bottom: 8px; }
+  .player-row { display: flex; align-items: center; justify-content: space-between; background: #2a2a2a; padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; }
+  .player-name { font-weight: bold; font-size: 14px; color: #fff; text-align: right; }
+  .player-dist { font-size: 11px; color: #aaa; display: block; }
+  .vol-control { display: flex; align-items: center; gap: 8px; }
+  input[type="range"] { width: 110px; accent-color: #00b06f; cursor: pointer; }
+  .vol-pct { font-size: 12px; width: 40px; text-align: left; color: #00ff88; font-weight: bold; }
 </style>
 </head>
 <body>
   <h2>🎙️ المايك الخارجي للعبة</h2>
   <p>أدخل الكود الذي ظهر لك داخل روبلوكس:</p>
-  <input id="codeInput" placeholder="مثال: A1B2C3" /><br>
+  <input type="text" id="codeInput" placeholder="مثال: A1B2C3" /><br>
   <button onclick="connectMic()">تشغيل المايك والاتصال</button>
   <div id="status">في انتظار إدخال الكود...</div>
+
+  <div id="nearbyBox">
+    <h3>👥 اللاعبون القريبون منك</h3>
+    <div id="nearbyList">لا يوجد لاعبون قريبون منك حالياً...</div>
+  </div>
+
   <div id="audioContainer"></div>
 
   <script src="/socket.io/socket.io.js"></script>
@@ -76,7 +100,10 @@ app.get('/', (req, res) => {
     let localStream;
     let peers = {};
     let audios = {};
+    let gainNodes = {};
+    let userVolumes = {};
     let isMuted = false;
+    let audioContext;
     const MAX_DIST = 50;
 
     async function connectMic() {
@@ -84,6 +111,7 @@ app.get('/', (req, res) => {
       if (!myCode) return alert("اكتب الكود أولاً!");
       try {
         localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioContext = new (window.AudioContext || window.webkitAudioContext)();
         document.getElementById('status').innerText = "جاري التحقق من الكود...";
         socket.emit('join', myCode);
         startAudioAnalyzer(localStream);
@@ -93,9 +121,8 @@ app.get('/', (req, res) => {
     }
 
     function startAudioAnalyzer(stream) {
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
+      const source = audioContext.createMediaStreamSource(stream);
+      const analyser = audioContext.createAnalyser();
       analyser.fftSize = 256;
       source.connect(analyser);
       const dataArray = new Uint8Array(analyser.frequencyBinCount);
@@ -124,7 +151,8 @@ app.get('/', (req, res) => {
 
     socket.on('joined', () => {
       document.getElementById('status').style.color = "#00ff88";
-      document.getElementById('status').innerText = "✅ متصل الآن! ارجع للعبة وتكلم (لا تقفل هذه الصفحة)";
+      document.getElementById('status').innerText = "✅ متصل الآن! ارجع للعبة والعب (لا تقفل هذه الصفحة)";
+      document.getElementById('nearbyBox').style.display = "block";
       socket.emit('ready-for-peers');
     });
 
@@ -168,67 +196,67 @@ app.get('/', (req, res) => {
           audio.srcObject = e.streams[0];
           audio.autoplay = true;
           audio.playsInline = true;
+          audio.muted = true; // الصوت يخرج عبر GainNode ليدعم الرفع حتى 200%
           audios[targetId] = audio;
           document.getElementById('audioContainer').appendChild(audio);
           audio.play().catch(err => console.log(err));
+
+          // تضخيم الصوت حتى 200% باستخدام Web Audio API
+          const streamSource = audioContext.createMediaStreamSource(e.streams[0]);
+          const gainNode = audioContext.createGain();
+          gainNode.gain.value = 1.0;
+          streamSource.connect(gainNode);
+          gainNode.connect(audioContext.destination);
+          gainNodes[targetId] = gainNode;
         }
       };
       return pc;
     }
 
+    function setCustomVol(userId, val) {
+      userVolumes[userId] = parseFloat(val);
+      const label = document.getElementById('pct-' + userId);
+      if (label) label.innerText = Math.round(val * 100) + '%';
+    }
+
     socket.on('positions', (allCodes) => {
       const me = allCodes[myCode];
       if (!me) return;
+
+      const listDiv = document.getElementById('nearbyList');
+      let currentNearbyIds = new Set();
+
       for (let c in allCodes) {
         if (c === myCode) continue;
         const other = allCodes[c];
-        if (other.socketId && audios[other.socketId]) {
-          const dx = me.pos.x - other.pos.x;
-          const dy = me.pos.y - other.pos.y;
-          const dz = me.pos.z - other.pos.z;
-          const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
-          audios[other.socketId].volume = dist >= MAX_DIST ? 0 : Math.max(0, 1 - (dist / MAX_DIST));
+        if (!other.socketId) continue;
+
+        const dx = me.pos.x - other.pos.x;
+        const dy = me.pos.y - other.pos.y;
+        const dz = me.pos.z - other.pos.z;
+        const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+
+        if (userVolumes[other.userId] === undefined) {
+          userVolumes[other.userId] = 1.0;
         }
-      }
-    });
-  </script>
-</body>
-</html>
-  `);
-});
 
-io.on('connection', (socket) => {
-  socket.on('join', (code) => {
-    if (!codes[code]) return socket.emit('error-msg', 'الكود غير صحيح أو منتهي! اطلب كود جديد من اللعبة.');
-    codes[code].socketId = socket.id;
-    socket.code = code;
-    socket.userId = codes[code].userId;
-    socket.emit('joined');
-  });
+        // حساب الصوت النهائي (المسافة × نسبة الرفع أو الخفض حتى 200%)
+        if (gainNodes[other.socketId]) {
+          const distFactor = dist >= MAX_DIST ? 0 : Math.max(0, 1 - (dist / MAX_DIST));
+          gainNodes[other.socketId].gain.value = distFactor * userVolumes[other.userId];
+        }
 
-  socket.on('voice-level', (lvl) => {
-    if (socket.userId) {
-      levels[socket.userId] = lvl;
-    }
-  });
-
-  socket.on('ready-for-peers', () => {
-    socket.broadcast.emit('user-joined', socket.id);
-  });
-
-  socket.on('signal', (data) => {
-    io.to(data.to).emit('signal', { from: socket.id, signal: data.signal });
-  });
-
-  socket.on('disconnect', () => {
-    if (socket.code && codes[socket.code]) {
-      codes[socket.code].socketId = null;
-    }
-    if (socket.userId) {
-      levels[socket.userId] = 0;
-    }
-  });
-});
-
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, '0.0.0.0', () => console.log('Server running on port ' + PORT));
+        if (dist < MAX_DIST) {
+          currentNearbyIds.add(other.userId);
+          let row = document.getElementById('row-' + other.userId);
+          if (!row) {
+            row = document.createElement('div');
+            row.className = 'player-row';
+            row.id = 'row-' + other.userId;
+            const currentPct = Math.round(userVolumes[other.userId] * 100);
+            row.innerHTML = \`
+              <div class="player-name">
+                @\${other.username}
+                <span class="player-dist" id="dist-\${other.userId}">يبعد \${Math.round(dist)}m</span>
+              </div>
+              <div class="vol-control">
