@@ -11,15 +11,26 @@ app.use(express.json());
 let codes = {};
 let users = {};
 let levels = {};
-let activeCalls = {}; // { userId: targetUserId }
+let activeCalls = {};
+let radioChannels = {};
+let radioTalking = {};
 
 app.post('/roblox', (req, res) => {
-  const { action, code, userId, username, players, muted, targetId } = req.body;
+  const { action, code, userId, username, players, muted, targetId, channel, talking } = req.body;
   if (action === 'register') {
     if (users[userId]) delete codes[users[userId]];
     codes[code] = { userId, username, socketId: null, pos: { x: 0, y: 0, z: 0 } };
     users[userId] = code;
     levels[userId] = 0;
+    return res.json({ status: 'ok' });
+  }
+  if (action === 'radio') {
+    if (channel && channel > 0) radioChannels[userId] = channel;
+    else { delete radioChannels[userId]; delete radioTalking[userId]; }
+    return res.json({ status: 'ok' });
+  }
+  if (action === 'radio-talk') {
+    radioTalking[userId] = talking === true;
     return res.json({ status: 'ok' });
   }
   if (action === 'call-start') {
@@ -37,6 +48,8 @@ app.post('/roblox', (req, res) => {
     const other = activeCalls[userId];
     delete activeCalls[userId];
     if (other) delete activeCalls[other];
+    delete radioChannels[userId];
+    delete radioTalking[userId];
     const c = users[userId];
     if (c && codes[c]) {
       if (codes[c].socketId) io.to(codes[c].socketId).emit('force-disconnect');
@@ -57,7 +70,7 @@ app.post('/roblox', (req, res) => {
       const c = users[p.userId];
       if (c && codes[c]) codes[c].pos = p.pos;
     });
-    io.emit('positions', { codes, activeCalls });
+    io.emit('positions', { codes, activeCalls, radioChannels, radioTalking });
     let connectedUsers = {};
     for (let uId in users) {
       const c = users[uId];
@@ -67,7 +80,6 @@ app.post('/roblox', (req, res) => {
   }
   res.json({ status: 'unknown' });
 });
-
 const htmlPage = `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -96,7 +108,7 @@ const htmlPage = `<!DOCTYPE html>
   <button id="joinBtn">تشغيل المايك والاتصال</button>
   <div id="status">في انتظار إدخال الكود...</div>
   <div id="nearbyBox">
-    <h3>👥 اللاعبون القريبون أو المتصلون بك</h3>
+    <h3>👥 المتصلون معك (قرب / جوال / راديو)</h3>
     <div id="nearbyList">لا يوجد أحد حالياً...</div>
   </div>
   <div id="audioContainer"></div>
@@ -198,7 +210,6 @@ const htmlPage = `<!DOCTYPE html>
         await pc.addIceCandidate(new RTCIceCandidate(signal));
       }
     });
-
     function createPeer(targetId) {
       const serverAddr = 'stun.l.' + 'google.com:19302';
       const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:' + serverAddr }] });
@@ -227,7 +238,7 @@ const htmlPage = `<!DOCTYPE html>
       return pc;
     }
 
-    socket.on('positions', ({ codes: allCodes, activeCalls }) => {
+    socket.on('positions', ({ codes: allCodes, activeCalls, radioChannels, radioTalking }) => {
       const me = allCodes[myCode];
       if (!me) {
         Object.values(gainNodes).forEach(g => g.gain.value = 0);
@@ -235,6 +246,7 @@ const htmlPage = `<!DOCTYPE html>
       }
       const listDiv = document.getElementById('nearbyList');
       let currentNearbyIds = new Set();
+      const myRadio = radioChannels && radioChannels[me.userId];
 
       for (let c in allCodes) {
         if (c === myCode) continue;
@@ -242,6 +254,10 @@ const htmlPage = `<!DOCTYPE html>
         if (!other.socketId) continue;
 
         const isOnCallWithMe = (activeCalls && activeCalls[me.userId] === other.userId);
+        const otherRadio = radioChannels && radioChannels[other.userId];
+        const isSameRadio = (myRadio && otherRadio && myRadio === otherRadio);
+        const isOtherTalkingOnRadio = isSameRadio && (radioTalking && radioTalking[other.userId] === true);
+
         const dx = me.pos.x - other.pos.x;
         const dy = me.pos.y - other.pos.y;
         const dz = me.pos.z - other.pos.z;
@@ -250,15 +266,17 @@ const htmlPage = `<!DOCTYPE html>
         if (userVolumes[other.userId] === undefined) userVolumes[other.userId] = 1.0;
 
         if (gainNodes[other.socketId]) {
-          // إذا في مكالمة جوال معي يشتغل الصوت 100% مهما كانت المسافة
-          const distFactor = isOnCallWithMe ? 1.0 : (dist >= MAX_DIST ? 0 : Math.max(0, 1 - (dist / MAX_DIST)));
+          const distFactor = (isOnCallWithMe || isOtherTalkingOnRadio) ? 1.0 : (dist >= MAX_DIST ? 0 : Math.max(0, 1 - (dist / MAX_DIST)));
           gainNodes[other.socketId].gain.value = distFactor * userVolumes[other.userId];
         }
 
-        if (dist < MAX_DIST || isOnCallWithMe) {
+        if (dist < MAX_DIST || isOnCallWithMe || isSameRadio) {
           currentNearbyIds.add(other.userId);
           let row = document.getElementById('row-' + other.userId);
-          const statusTxt = isOnCallWithMe ? '📞 في مكالمة جوال' : ('يبعد ' + Math.round(dist) + 'm');
+          let statusTxt = 'يبعد ' + Math.round(dist) + 'm';
+          if (isOnCallWithMe) statusTxt = '📞 مكالمة جوال';
+          else if (isSameRadio) statusTxt = isOtherTalkingOnRadio ? '📻 يتحدث الآن #' + myRadio : '📻 راديو #' + myRadio;
+
           if (!row) {
             row = document.createElement('div');
             row.className = 'player-row';
@@ -320,7 +338,7 @@ const htmlPage = `<!DOCTYPE html>
           emptyMsg.id = 'emptyMsg';
           emptyMsg.style.color = '#888';
           emptyMsg.style.fontSize = '13px';
-          emptyMsg.textContent = 'لا يوجد أحد قريب أو متصل بك حالياً...';
+          emptyMsg.textContent = 'لا يوجد أحد متصل بك حالياً...';
           listDiv.appendChild(emptyMsg);
         }
       } else if (emptyMsg) {
