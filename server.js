@@ -8,17 +8,27 @@ const io = new Server(server, { cors: { origin: "*" } });
 
 app.use(express.json());
 
-let codes = {}; // { code: { userId, username, socketId, pos: {x,y,z} } }
-let users = {}; // { userId: code }
+let codes = {};
+let users = {};
+let levels = {};
 
-// استقبال الإحداثيات والأكواد من روبلوكس
 app.post('/roblox', (req, res) => {
-  const { action, code, userId, username, players } = req.body;
+  const { action, code, userId, username, players, muted } = req.body;
 
   if (action === 'register') {
     if (users[userId]) delete codes[users[userId]];
     codes[code] = { userId, username, socketId: null, pos: { x: 0, y: 0, z: 0 } };
     users[userId] = code;
+    levels[userId] = 0;
+    return res.json({ status: 'ok' });
+  }
+
+  if (action === 'mute') {
+    const c = users[userId];
+    if (c && codes[c] && codes[c].socketId) {
+      io.to(codes[c].socketId).emit('set-mute', muted);
+    }
+    if (muted) levels[userId] = 0;
     return res.json({ status: 'ok' });
   }
 
@@ -29,15 +39,14 @@ app.post('/roblox', (req, res) => {
         codes[c].pos = p.pos;
       }
     });
-    // إرسال المسافات للمتصلين
     io.emit('positions', codes);
-    return res.json({ status: 'ok' });
+    // إرسال مستوى صوت كل لاعب لروبلوكس
+    return res.json({ status: 'ok', levels: levels });
   }
 
   res.json({ status: 'unknown' });
 });
 
-// صفحة الويب اللي يفتحها اللاعب في المتصفح
 app.get('/', (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -67,22 +76,54 @@ app.get('/', (req, res) => {
     let localStream;
     let peers = {};
     let audios = {};
-    const MAX_DIST = 45; // المسافة اللي يختفي بعدها الصوت تماماً
+    let isMuted = false;
+    const MAX_DIST = 45;
 
     async function connectMic() {
       myCode = document.getElementById('codeInput').value.trim().toUpperCase();
       if (!myCode) return alert("اكتب الكود أولاً!");
-      
       try {
         localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         document.getElementById('status').innerText = "جاري التحقق من الكود...";
         socket.emit('join', myCode);
+        startAudioAnalyzer(localStream);
       } catch (e) {
         alert("لازم تسمح للمتصفح باستخدام المايكروفون!");
       }
     }
 
-    socket.on('joined', (msg) => {
+    // قياس ارتفاع الصوت لإرساله فوق رأس اللاعب
+    function startAudioAnalyzer(stream) {
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const source = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+      setInterval(() => {
+        if (!myCode || isMuted) {
+          socket.emit('voice-level', 0);
+          return;
+        }
+        analyser.getByteFrequencyData(dataArray);
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
+        let avg = sum / dataArray.length;
+        let level = Math.min(1, Math.max(0, (avg - 8) / 45));
+        socket.emit('voice-level', level);
+      }, 150);
+    }
+
+    socket.on('set-mute', (muted) => {
+      isMuted = muted;
+      if (localStream) {
+        localStream.getAudioTracks().forEach(track => track.enabled = !muted);
+        document.getElementById('status').innerText = muted ? "🔇 المايك مكتوم من اللعبة" : "✅ المايك مفتوح الآن!";
+      }
+    });
+
+    socket.on('joined', () => {
       document.getElementById('status').style.color = "#00ff88";
       document.getElementById('status').innerText = "✅ متصل الآن! ارجع للعبة وتكلم (لا تقفل هذه الصفحة)";
       socket.emit('ready-for-peers');
@@ -115,7 +156,8 @@ app.get('/', (req, res) => {
     });
 
     function createPeer(targetId) {
-      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:https://google.com' }] });
+      const stunUrl = 'stun:' + 'https://google.com';
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: stunUrl }] });
       peers[targetId] = pc;
       localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
       pc.onicecandidate = e => { if (e.candidate) socket.emit('signal', { to: targetId, signal: e.candidate }); };
@@ -131,7 +173,6 @@ app.get('/', (req, res) => {
       return pc;
     }
 
-    // التحكم بمستوى الصوت حسب المسافة في روبلوكس
     socket.on('positions', (allCodes) => {
       const me = allCodes[myCode];
       if (!me) return;
@@ -143,12 +184,7 @@ app.get('/', (req, res) => {
           const dy = me.pos.y - other.pos.y;
           const dz = me.pos.z - other.pos.z;
           const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
-          
-          if (dist >= MAX_DIST) {
-            audios[other.socketId].volume = 0; // كتم تام إذا بعد
-          } else {
-            audios[other.socketId].volume = Math.max(0, 1 - (dist / MAX_DIST)); // يضعف تدريجياً
-          }
+          audios[other.socketId].volume = dist >= MAX_DIST ? 0 : Math.max(0, 1 - (dist / MAX_DIST));
         }
       }
     });
@@ -163,7 +199,14 @@ io.on('connection', (socket) => {
     if (!codes[code]) return socket.emit('error-msg', 'الكود غير صحيح أو منتهي! اطلب كود جديد من اللعبة.');
     codes[code].socketId = socket.id;
     socket.code = code;
+    socket.userId = codes[code].userId;
     socket.emit('joined');
+  });
+
+  socket.on('voice-level', (lvl) => {
+    if (socket.userId) {
+      levels[socket.userId] = lvl;
+    }
   });
 
   socket.on('ready-for-peers', () => {
@@ -177,6 +220,9 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => {
     if (socket.code && codes[socket.code]) {
       codes[socket.code].socketId = null;
+    }
+    if (socket.userId) {
+      levels[socket.userId] = 0;
     }
   });
 });
