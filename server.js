@@ -6,7 +6,7 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 
 let codes = {};
 let users = {};
@@ -14,9 +14,11 @@ let levels = {};
 let activeCalls = {};
 let radioChannels = {};
 let radioTalking = {};
+let voiceNotes = {};
+let pendingVoiceDeliveries = {};
 
 app.post('/roblox', (req, res) => {
-  const { action, code, userId, username, players, muted, targetId, channel, talking } = req.body;
+  const { action, code, userId, username, players, muted, targetId, channel, talking, voiceId } = req.body;
   if (action === 'register') {
     if (users[userId]) delete codes[users[userId]];
     codes[code] = { userId, username, socketId: null, pos: { x: 0, y: 0, z: 0 } };
@@ -42,6 +44,24 @@ app.post('/roblox', (req, res) => {
     const other = activeCalls[userId];
     delete activeCalls[userId];
     if (other) delete activeCalls[other];
+    return res.json({ status: 'ok' });
+  }
+  if (action === 'voice-record-start') {
+    const c = users[userId];
+    if (c && codes[c] && codes[c].socketId) io.to(codes[c].socketId).emit('start-voice-record');
+    return res.json({ status: 'ok' });
+  }
+  if (action === 'voice-record-stop') {
+    const c = users[userId];
+    if (c && codes[c] && codes[c].socketId) io.to(codes[c].socketId).emit('stop-voice-record', { targetId });
+    return res.json({ status: 'ok' });
+  }
+  if (action === 'voice-play') {
+    const c = users[userId];
+    const audioData = voiceNotes[voiceId];
+    if (c && codes[c] && codes[c].socketId && audioData) {
+      io.to(codes[c].socketId).emit('play-voice-note', { audio: audioData });
+    }
     return res.json({ status: 'ok' });
   }
   if (action === 'leave') {
@@ -76,7 +96,9 @@ app.post('/roblox', (req, res) => {
       const c = users[uId];
       if (c && codes[c] && codes[c].socketId) connectedUsers[uId] = true;
     }
-    return res.json({ status: 'ok', levels: levels, connected: connectedUsers });
+    let readyVoices = pendingVoiceDeliveries;
+    pendingVoiceDeliveries = {};
+    return res.json({ status: 'ok', levels: levels, connected: connectedUsers, readyVoices: readyVoices });
   }
   res.json({ status: 'unknown' });
 });
@@ -123,6 +145,10 @@ const htmlPage = `<!DOCTYPE html>
     let userVolumes = {};
     let isMuted = false;
     let audioContext;
+    let mediaRecorder = null;
+    let audioChunks = [];
+    let recordTargetId = null;
+    let recordStartTime = 0;
     const MAX_DIST = 50;
 
     document.getElementById('joinBtn').addEventListener('click', async () => {
@@ -160,6 +186,39 @@ const htmlPage = `<!DOCTYPE html>
       }, 150);
     }
 
+    socket.on('start-voice-record', () => {
+      if (!localStream) return;
+      audioChunks = [];
+      recordStartTime = Date.now();
+      mediaRecorder = new MediaRecorder(localStream);
+      mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
+      mediaRecorder.onstop = () => {
+        const dur = Math.max(1, Math.round((Date.now() - recordStartTime) / 1000));
+        const blob = new Blob(audioChunks, { type: 'audio/webm' });
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          socket.emit('upload-voice-note', { audio: reader.result, targetId: recordTargetId, duration: dur });
+        };
+        reader.readAsDataURL(blob);
+      };
+      mediaRecorder.start();
+      document.getElementById('status').innerText = "🔴 جاري تسجيل رسالة صوتية للواتساب...";
+    });
+
+    socket.on('stop-voice-record', (data) => {
+      recordTargetId = data.targetId;
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        mediaRecorder.stop();
+        document.getElementById('status').innerText = "✅ متصل الآن! ارجع للعبة والعب (لا تقفل هذه الصفحة)";
+      }
+    });
+
+    socket.on('play-voice-note', (data) => {
+      if (data && data.audio) {
+        const aud = new Audio(data.audio);
+        aud.play().catch(err => console.log(err));
+      }
+    });
     socket.on('force-disconnect', () => {
       if (localStream) localStream.getTracks().forEach(t => t.stop());
       Object.values(peers).forEach(p => p.close());
@@ -237,7 +296,6 @@ const htmlPage = `<!DOCTYPE html>
       };
       return pc;
     }
-
     socket.on('positions', ({ codes: allCodes, activeCalls, radioChannels, radioTalking }) => {
       const me = allCodes[myCode];
       if (!me) {
@@ -360,6 +418,12 @@ io.on('connection', (socket) => {
     socket.emit('joined');
   });
   socket.on('voice-level', (lvl) => { if (socket.userId) levels[socket.userId] = lvl; });
+  socket.on('upload-voice-note', (data) => {
+    if (!socket.userId || !data || !data.audio) return;
+    const voiceId = 'v_' + Date.now() + '_' + Math.floor(Math.random() * 9999);
+    voiceNotes[voiceId] = data.audio;
+    pendingVoiceDeliveries[socket.userId] = { voiceId, targetId: data.targetId, duration: data.duration || 1 };
+  });
   socket.on('ready-for-peers', () => socket.broadcast.emit('user-joined', socket.id));
   socket.on('signal', (data) => io.to(data.to).emit('signal', { from: socket.id, signal: data.signal }));
   socket.on('disconnect', () => {
@@ -370,10 +434,5 @@ io.on('connection', (socket) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, '0.0.0.0', () => console.log('Server running on port ' + PORT));
-process.on('uncaughtException', (err) => {
-  console.error('خطأ غير متوقع:', err);
-});
-
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('مشكلة في الاتصال:', reason);
-});
+process.on('uncaughtException', (err) => console.error('خطأ غير متوقع:', err));
+process.on('unhandledRejection', (reason) => console.error('مشكلة في الاتصال:', reason));
