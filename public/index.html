@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f141c">
+<title>🎙️ المايك الخارجي</title>
+<style>
+:root{--bg:#0f141c;--card:#171e29;--card2:#1f2836;--tx:#e8edf5;--mut:#8b97a8;--ok:#00e676;--warn:#ffb300;--err:#ff5252;--acc:#2f8cff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;padding:max(14px,env(safe-area-inset-top)) 14px max(20px,env(safe-area-inset-bottom));min-height:100vh}
+.wrap{max-width:520px;margin:0 auto}
+h1{font-size:20px;margin:6px 0 12px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.chip{font-size:12px;padding:5px 10px;border-radius:99px;background:var(--card2);color:var(--mut);white-space:nowrap}
+.chip.ok{background:#0b3d25;color:var(--ok)}.chip.warn{background:#4a3500;color:var(--warn)}.chip.err{background:#4a1414;color:var(--err)}
+.card{background:var(--card);border-radius:16px;padding:16px;margin-bottom:12px}
+input[type=text]{width:100%;font-size:30px;letter-spacing:6px;text-align:center;text-transform:uppercase;padding:12px;border-radius:12px;border:2px solid #2a3547;background:var(--card2);color:var(--ok);font-weight:700;outline:none}
+input[type=text]:focus{border-color:var(--acc)}
+button{font:inherit;cursor:pointer;border:0;border-radius:12px;padding:14px 16px;font-weight:700;color:#fff;background:var(--acc)}
+button.big{width:100%;font-size:18px;margin-top:12px;padding:16px}
+button.sec{background:var(--card2);color:var(--tx)}button.red{background:#c62828}button:disabled{opacity:.5}
+.row{display:flex;gap:8px;align-items:center}.row>*{flex:1}
+.meter{height:12px;border-radius:99px;background:var(--card2);overflow:hidden;margin:10px 0}
+.meter>div{height:100%;width:0;background:linear-gradient(90deg,#00e676,#ffeb3b,#ff5252);transition:width .08s}
+.msg{font-size:14px;color:var(--mut);margin-top:10px;min-height:20px;line-height:1.6}
+.msg.err{color:var(--err)}.msg.ok{color:var(--ok)}
+.peer{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid #243044}
+.peer:first-child{border-top:0}
+.peer .n{flex:1.2;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.peer .n small{display:block;color:var(--mut);font-weight:400;font-size:11px}
+.peer.talk .n{color:var(--ok)}
+.peer input[type=range]{flex:1;min-width:70px}
+.peer button{padding:6px 10px;font-size:14px;flex:0}
+details{background:var(--card);border-radius:16px;padding:12px 16px;margin-bottom:12px}
+summary{cursor:pointer;font-weight:700}
+details ul{margin:8px 0 0;padding:0 18px;color:var(--mut);line-height:1.9;font-size:14px}
+.hide{display:none!important}
+#rec{color:var(--err);font-weight:700;text-align:center}
+#unlock{position:sticky;bottom:10px;background:var(--warn);color:#000}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span>🎙️ المايك الخارجي</span><span id="chip" class="chip">غير متصل</span></h1>
+
+  <div id="setup" class="card">
+    <div style="margin-bottom:8px;color:var(--mut)">اكتب الكود الظاهر لك داخل اللعبة:</div>
+    <input id="code" type="text" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABC123">
+    <button id="startBtn" class="big">🎙️ تفعيل المايك</button>
+    <div id="msg" class="msg"></div>
+  </div>
+
+  <div id="main" class="hide">
+    <div class="card">
+      <div class="row">
+        <button id="muteBtn" class="sec">🎙️ المايك شغّال</button>
+        <button id="testBtn" class="sec">🔊 اختبار الصوت</button>
+      </div>
+      <div class="meter"><div id="lvl"></div></div>
+      <div id="status" class="msg"></div>
+      <div id="rec" class="hide">🔴 جاري تسجيل رسالة صوتية…</div>
+    </div>
+    <div class="card">
+      <div style="font-weight:700;margin-bottom:6px">👥 اللي حولك</div>
+      <div id="peers"><div class="msg">ما أحد قريب منك الحين</div></div>
+    </div>
+  </div>
+
+  <details id="help">
+    <summary>📱 نصائح للجوال</summary>
+    <ul>
+      <li>بعد التفعيل ارجع للعبة، وخلّ هذه الصفحة مفتوحة ولا تمسحها من التطبيقات الأخيرة.</li>
+      <li>أندرويد: استخدم Chrome. لو تقدر افتح الصفحة في نافذة عائمة أو شاشة مقسمة فهذا أضمن.</li>
+      <li>آيفون: استخدم Safari، وإذا قفلت الشاشة قد يوقف المايك. ارجع للصفحة وراح يتصل لحاله.</li>
+      <li>إذا ما سمعت أحد اضغط «اختبار الصوت»، وإذا ظهر زر أصفر «تفعيل الصوت» اضغطه.</li>
+      <li>إذا انقطع النت يرجع الاتصال تلقائياً وما تحتاج تعيد الكود.</li>
+    </ul>
+  </details>
+</div>
+<button id="unlock" class="big hide">🔊 اضغط لتفعيل الصوت</button>
+<div id="audios" style="position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden"></div>
+<audio id="keep" playsinline></audio>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const ua = navigator.userAgent;
+const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isMobile = isIOS || /Android|Mobile/i.test(ua);
+const deviceId = (() => {
+  let d = null;
+  try { d = localStorage.getItem('micDeviceId'); } catch (e) {}
+  if (!d) {
+    d = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (String(Math.random()).slice(2) + Date.now());
+    try { localStorage.setItem('micDeviceId', d); } catch (e) {}
+  }
+  return d;
+})();
+const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+
+let socket = null, myCode = '', joined = false;
+let ice = [{ urls: 'stun:stun.l.google.com:19302' }];
+let localStream = null, audioCtx = null, micAnalyser = null, micBuf = null;
+let muted = false, serverMuted = false;
+let wakeLock = null;
+let voiceEl = null;
+const peers = new Map();
+const early = new Map();
+const userVol = {}, userMute = {};
+let lastNearby = [];
+let lastLevelSent = 0;
+
+function setChip(t, c) { const e = $('chip'); e.textContent = t; e.className = 'chip ' + (c || ''); }
+function setMsg(t, c) { const e = $('msg'); e.textContent = t || ''; e.className = 'msg ' + (c || ''); }
+function setStatus(t, c) { const e = $('status'); e.textContent = t || ''; e.className = 'msg ' + (c || ''); }
+
+// prefill code from ?c= or last session
+(() => {
+  const q = new URLSearchParams(location.search).get('c');
+  let saved = '';
+  try { saved = sessionStorage.getItem('micCode') || ''; } catch (e) {}
+  const c = (q || saved || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  if (c) $('code').value = c;
+  if (isMobile) $('help').open = true;
+})();
+
+function micErr(e) {
+  const n = e && e.name;
+  if (n === 'NotAllowedError' || n === 'SecurityError') return 'ما انعطى إذن المايك. اسمح للمايك من إعدادات المتصفح وحاول مرة ثانية.';
+  if (n === 'NotFoundError') return 'ما لقيت مايك في جهازك.';
+  if (n === 'NotReadableError') return 'المايك مستخدم من تطبيق ثاني. سكّره وحاول.';
+  return 'تعذّر تشغيل المايك: ' + (e && e.message || e);
+}
+
+async function start() {
+  const code = $('code').value.trim().toUpperCase();
+  if (!/^[A-Z0-9]{6}$/.test(code)) { setMsg('اكتب الكود المكوّن من 6 خانات', 'err'); return; }
+  myCode = code;
+  try { sessionStorage.setItem('micCode', code); } catch (e) {}
+  // everything audio-related is created synchronously inside the tap (required on iOS/Android)
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    audioCtx = audioCtx || new AC();
+    if (audioCtx.resume) audioCtx.resume();
+  } catch (e) {}
+  try {
+    voiceEl = voiceEl || new Audio();
+    voiceEl.src = SILENT_WAV; voiceEl.play().catch(() => {});
+  } catch (e) {}
+  $('startBtn').disabled = true;
+  setMsg('جاري طلب إذن المايك…');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setMsg('هذا المتصفح لا يدعم المايك. استخدم Chrome أو Safari.', 'err'); $('startBtn').disabled = false; return;
+  }
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }, video: false });
+  } catch (e) {
+    setMsg(micErr(e), 'err'); $('startBtn').disabled = false; return;
+  }
+  watchTracks();
+  setupMeter();
+  startKeepAlive();
+  requestWakeLock();
+  $('setup').classList.add('hide');
+  $('main').classList.remove('hide');
+  setStatus('جاري الاتصال بالسيرفر…');
+  connectSocket();
+}
+
+function watchTracks() {
+  localStream.getAudioTracks().forEach(t => {
+    t.onended = () => { setStatus('انقطع المايك، جاري إعادة تشغيله…', 'err'); ensureMic(); };
+  });
+}
+
+async function ensureMic() {
+  if (!localStream) return;
+  const t = localStream.getAudioTracks()[0];
+  if (t && t.readyState === 'live') return;
+  try {
+    const ns = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }, video: false });
+    const nt = ns.getAudioTracks()[0];
+    nt.enabled = !(muted || serverMuted);
+    peers.forEach(p => { const s = p.pc.getSenders().find(x => x.track === null || (x.track && x.track.kind === 'audio')); if (s) s.replaceTrack(nt).catch(() => {}); });
+    localStream = ns;
+    watchTracks(); setupMeter();
+    setStatus('رجع المايك يشتغل ✅', 'ok');
+  } catch (e) { setStatus('اضغط على الصفحة لإعادة تشغيل المايك: ' + micErr(e), 'err'); }
+}
+
+function setupMeter() {
+  try {
+    if (!audioCtx) return;
+    const src = audioCtx.createMediaStreamSource(localStream);
+    micAnalyser = audioCtx.createAnalyser();
+    micAnalyser.fftSize = 512;
+    src.connect(micAnalyser);
+    micBuf = new Uint8Array(micAnalyser.fftSize);
+  } catch (e) { micAnalyser = null; }
+}
+function rms(an, buf) {
+  an.getByteTimeDomainData(buf);
+  let s = 0;
+  for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; s += v * v; }
+  return Math.sqrt(s / buf.length);
+}
+setInterval(() => {
+  let lv = 0;
+  if (micAnalyser && micBuf && !(muted || serverMuted)) lv = Math.min(1, rms(micAnalyser, micBuf) * 5);
+  $('lvl').style.width = Math.round(lv * 100) + '%';
+  const now = Date.now();
+  if (socket && joined && now - lastLevelSent > 140) { lastLevelSent = now; socket.emit('voice-level', +lv.toFixed(2)); }
+}, 100);
+
+function startKeepAlive() {
+  try {
+    if (!audioCtx) return;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    g.gain.value = 0.00002;
+    const dest = audioCtx.createMediaStreamDestination();
+    osc.connect(g); g.connect(dest); osc.start();
+    const k = $('keep'); k.srcObject = dest.stream; k.play().catch(() => {});
+  } catch (e) {}
+  try {
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: 'المايك الخارجي', artist: 'شغّال' });
+      ['pause', 'stop'].forEach(a => { try { navigator.mediaSession.setActionHandler(a, () => {}); } catch (e) {} });
+    }
+  } catch (e) {}
+}
+async function requestWakeLock() {
+  try { if ('wakeLock' in navigator) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => {});
+    if (!wakeLock && localStream) requestWakeLock();
+    ensureMic();
+    resumeAudios();
+    if (socket && !socket.connected) socket.connect();
+  }
+});
+['touchstart', 'click'].forEach(ev => document.addEventListener(ev, () => { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {}); }, { passive: true }));
+
+// ---------- socket ----------
+function connectSocket() {
+  socket = io({ transports: ['websocket', 'polling'], reconnection: true, reconnectionDelay: 500, reconnectionDelayMax: 4000 });
+  socket.on('connect', () => { setChip('جاري التسجيل…', 'warn'); socket.emit('join', { code: myCode, deviceId, mobile: isMobile }); });
+  socket.on('joined', (d) => {
+    joined = true;
+    if (d && d.ice) ice = d.ice;
+    serverMuted = !!(d && d.mute);
+    applyMute();
+    setChip('متصل ✅', 'ok');
+    setStatus('المايك شغّال. ارجع للعبة وتكلّم 🎙️', 'ok');
+  });
+  socket.on('error-msg', (m) => { setChip('خطأ', 'err'); backToSetup(m); });
+  socket.on('disconnect', () => { joined = false; closeAllPeers(); setChip('إعادة اتصال…', 'warn'); setStatus('انقطع الاتصال، جاري المحاولة تلقائياً…', 'err'); });
+  socket.on('server-restart', () => { setStatus('السيرفر يعيد التشغيل، جاري إعادة الاتصال…', 'err'); });
+  socket.on('replaced', () => { backToSetup('تم فتح الكود من صفحة ثانية.'); });
+  socket.on('code-expired', () => { backToSetup('الكود انتهى. ارجع للعبة وخذ كود جديد.'); });
+  socket.on('force-disconnect', () => { backToSetup('انفصلت من اللعبة. إذا رجعت للعبة خذ كود جديد.'); });
+  socket.on('set-mute', (m) => { serverMuted = !!m; applyMute(); });
+  socket.on('peer-add', (d) => { if (d && d.id) addPeer(d.id, !!d.initiator); });
+  socket.on('peer-remove', (d) => { if (d && d.id) removePeer(d.id); });
+  socket.on('signal', onSignal);
+  socket.on('nearby', onNearby);
+  socket.on('start-voice-record', startRecording);
+  socket.on('stop-voice-record', (d) => stopRecording(d && d.targetId));
+  socket.on('play-voice-note', (d) => playNote(d && d.audio));
+  socket.on('voice-missing', () => setStatus('الرسالة الصوتية انتهت صلاحيتها.', 'err'));
+  socket.on('note-error', (m) => setStatus(String(m), 'err'));
+}
+function backToSetup(m) {
+  closeAllPeers();
+  joined = false;
+  try { if (socket) socket.disconnect(); } catch (e) {}
+  try { sessionStorage.removeItem('micCode'); } catch (e) {}
+  $('main').classList.add('hide'); $('setup').classList.remove('hide');
+  $('startBtn').disabled = false;
+  setMsg(m, 'err');
+  setChip('غير متصل', 'err');
+}
+
+// ---------- peers ----------
+function addPeer(id, initiator) {
+  if (!localStream) return;
+  if (peers.has(id)) removePeer(id);
+  const pc = new RTCPeerConnection({ iceServers: ice });
+  const p = { id, pc, initiator, audio: null, src: null, gain: null, an: null, buf: null, mode: isMobile ? 'element' : 'webaudio', stream: null, pend: [], g: 0, uid: null, name: '', m: 'near', d: 0, lv: 0, silentChecks: 0, fixedVol: false };
+  peers.set(id, p);
+  localStream.getAudioTracks().forEach(t => pc.addTrack(t, localStream));
+  try {
+    const s = pc.getSenders()[0];
+    if (s) { const pr = s.getParameters(); pr.encodings = (pr.encodings && pr.encodings.length) ? pr.encodings : [{}]; pr.encodings[0].maxBitrate = 40000; s.setParameters(pr).catch(() => {}); }
+  } catch (e) {}
+  pc.onicecandidate = (e) => { if (e.candidate && socket) socket.emit('signal', { to: id, data: { candidate: e.candidate } }); };
+  pc.ontrack = (e) => { p.stream = (e.streams && e.streams[0]) || new MediaStream([e.track]); attachPlayback(p); };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'failed') { if (socket) socket.emit('peer-retry', { id }); removePeer(id); }
+  };
+  if (initiator) negotiate(p);
+  const q = early.get(id);
+  if (q) { early.delete(id); q.forEach(d => handleSignal(p, d)); }
+}
+async function negotiate(p) {
+  try {
+    const offer = await p.pc.createOffer();
+    await p.pc.setLocalDescription(offer);
+    if (socket) socket.emit('signal', { to: p.id, data: { sdp: p.pc.localDescription } });
+  } catch (e) { console.warn(e); }
+}
+async function handleSignal(p, data) {
+  try {
+    if (data.sdp) {
+      await p.pc.setRemoteDescription(data.sdp);
+      while (p.pend.length) { await p.pc.addIceCandidate(p.pend.shift()).catch(() => {}); }
+      if (data.sdp.type === 'offer') {
+        const ans = await p.pc.createAnswer();
+        await p.pc.setLocalDescription(ans);
+        if (socket) socket.emit('signal', { to: p.id, data: { sdp: p.pc.localDescription } });
+      }
+    } else if (data.candidate) {
+      if (p.pc.remoteDescription) await p.pc.addIceCandidate(data.candidate).catch(() => {}); else p.pend.push(data.candidate);
+    }
+  } catch (e) { console.warn(e); }
+}
+function onSignal(msg) {
+  if (!msg || !msg.data) return;
+  const p = peers.get(msg.from);
+  if (p) return handleSignal(p, msg.data);
+  const q = early.get(msg.from) || [];
+  q.push(msg.data); early.set(msg.from, q);
+  setTimeout(() => early.delete(msg.from), 8000);
+}
+function removePeer(id) {
+  const p = peers.get(id);
+  if (!p) return;
+  peers.delete(id);
+  try { p.pc.close(); } catch (e) {}
+  try { if (p.src) p.src.disconnect(); if (p.gain) p.gain.disconnect(); } catch (e) {}
+  if (p.audio) { try { p.audio.pause(); p.audio.srcObject = null; p.audio.remove(); } catch (e) {} }
+}
+function closeAllPeers() { [...peers.keys()].forEach(removePeer); early.clear(); lastNearby = []; renderPeers(); }
+
+function attachPlayback(p) {
+  const a = document.createElement('audio');
+  a.autoplay = true; a.playsInline = true; a.setAttribute('playsinline', '');
+  a.srcObject = p.stream;
+  $('audios').appendChild(a);
+  p.audio = a;
+  if (p.mode === 'webaudio' && audioCtx) {
+    try {
+      a.muted = true; // required by Chrome so the remote stream starts flowing
+      p.src = audioCtx.createMediaStreamSource(p.stream);
+      p.gain = audioCtx.createGain(); p.gain.gain.value = 0;
+      p.an = audioCtx.createAnalyser(); p.an.fftSize = 512; p.buf = new Uint8Array(p.an.fftSize);
+      p.src.connect(p.gain); p.gain.connect(audioCtx.destination); p.src.connect(p.an);
+    } catch (e) { switchToElement(p); }
+  } else { a.muted = false; }
+  a.play().catch(() => { $('unlock').classList.remove('hide'); });
+  applyGain(p);
+}
+function switchToElement(p) {
+  p.mode = 'element';
+  try { if (p.src) p.src.disconnect(); if (p.gain) p.gain.disconnect(); } catch (e) {}
+  p.src = p.gain = p.an = null;
+  if (p.audio) { p.audio.muted = false; p.audio.play().catch(() => { $('unlock').classList.remove('hide'); }); }
+  applyGain(p);
+}
+function applyGain(p) {
+  const u = p.uid;
+  const vol = (u && userVol[u] != null) ? userVol[u] : 1;
+  const g = (u && userMute[u]) ? 0 : p.g * vol;
+  if (p.mode === 'webaudio' && p.gain) {
+    try { p.gain.gain.setTargetAtTime(g, audioCtx.currentTime, 0.06); } catch (e) { p.gain.gain.value = g; }
+  } else if (p.audio) {
+    if (p.fixedVol) { p.audio.muted = g < 0.06; return; }
+    const v = Math.max(0, Math.min(1, g));
+    p.audio.muted = false;
+    p.audio.volume = v;
+    if (v > 0.05 && v < 0.95 && Math.abs(p.audio.volume - v) > 0.03) { p.fixedVol = true; p.audio.volume = 1; p.audio.muted = g < 0.06; } // iOS ignores .volume
+  }
+}
+function resumeAudios() { peers.forEach(p => { if (p.audio && p.audio.paused) p.audio.play().catch(() => {}); }); }
+$('unlock').addEventListener('click', () => {
+  if (audioCtx && audioCtx.resume) audioCtx.resume();
+  resumeAudios();
+  $('unlock').classList.add('hide');
+});
+// self-heal: if WebAudio path stays silent while the other side talks, fall back to the <audio> element
+setInterval(() => {
+  peers.forEach(p => {
+    if (p.mode !== 'webaudio' || !p.an) return;
+    if (p.lv > 0.25 && p.g > 0.15) {
+      if (rms(p.an, p.buf) < 0.002) { if (++p.silentChecks >= 3) switchToElement(p); } else p.silentChecks = 0;
+    } else p.silentChecks = 0;
+  });
+}, 1200);
+
+function onNearby(d) {
+  if (!d || !Array.isArray(d.o)) return;
+  lastNearby = d.o;
+  const seen = new Set();
+  d.o.forEach(o => {
+    const p = peers.get(o.s);
+    if (!p) return;
+    seen.add(o.s);
+    p.uid = o.u; p.name = o.n; p.g = o.g; p.m = o.m; p.d = o.d; p.lv = o.lv;
+    applyGain(p);
+  });
+  peers.forEach((p, id) => { if (!seen.has(id)) { p.g = 0; applyGain(p); } });
+  renderPeers();
+}
+
+let lastRender = 0;
+function renderPeers() {
+  const now = Date.now();
+  if (now - lastRender < 250) return;
+  lastRender = now;
+  const box = $('peers');
+  if (!lastNearby.length) { box.innerHTML = '<div class="msg">ما أحد قريب منك الحين</div>'; return; }
+  const active = document.activeElement;
+  if (active && active.type === 'range' && box.contains(active)) return; // don't rebuild while dragging a slider
+  box.innerHTML = '';
+  lastNearby.forEach(o => {
+    const row = document.createElement('div');
+    row.className = 'peer' + (o.lv > 0.15 && o.g > 0 ? ' talk' : '');
+    const n = document.createElement('div'); n.className = 'n';
+    n.textContent = o.n || ('#' + o.u);
+    const sm = document.createElement('small');
+    sm.textContent = (o.m === 'call' ? '📞 مكالمة' : o.m === 'radio' ? '📻 لاسلكي' : o.m === 'radio-idle' ? '📻 على نفس الموجة' : '📍 ' + o.d + ' م');
+    n.appendChild(sm);
+    const r = document.createElement('input'); r.type = 'range'; r.min = 0; r.max = 100; r.value = Math.round(((userVol[o.u] != null) ? userVol[o.u] : 1) * 100);
+    r.oninput = () => { userVol[o.u] = r.value / 100; const p = peers.get(o.s); if (p) applyGain(p); };
+    const b = document.createElement('button'); b.className = 'sec'; b.textContent = userMute[o.u] ? '🔇' : '🔊';
+    b.onclick = () => { userMute[o.u] = !userMute[o.u]; b.textContent = userMute[o.u] ? '🔇' : '🔊'; const p = peers.get(o.s); if (p) applyGain(p); };
+    row.append(n, r, b);
+    box.appendChild(row);
+  });
+}
+
+// ---------- mute ----------
+function applyMute() {
+  if (localStream) localStream.getAudioTracks().forEach(t => { t.enabled = !(muted || serverMuted); });
+  $('muteBtn').textContent = (muted || serverMuted) ? '🔇 المايك مكتوم' : '🎙️ المايك شغّال';
+  $('muteBtn').className = (muted || serverMuted) ? 'red' : 'sec';
+}
+$('muteBtn').addEventListener('click', () => { muted = !muted; applyMute(); });
+$('testBtn').addEventListener('click', () => {
+  try {
+    if (audioCtx) { audioCtx.resume(); const o = audioCtx.createOscillator(), g = audioCtx.createGain(); g.gain.value = 0.15; o.frequency.value = 660; o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + 0.35); }
+  } catch (e) {}
+  resumeAudios();
+  setStatus('إذا سمعت صوت «بيب» فالسماعة شغالة ✅');
+});
+
+// ---------- voice notes ----------
+let rec = null, recChunks = [], recStart = 0, recTimer = null, recMime = '';
+function pickMime() {
+  if (!window.MediaRecorder) return '';
+  const c = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+  for (const m of c) { try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) {} }
+  return '';
+}
+function startRecording() {
+  if (rec || !localStream) return;
+  try {
+    recMime = pickMime();
+    rec = recMime ? new MediaRecorder(localStream, { mimeType: recMime }) : new MediaRecorder(localStream);
+    recChunks = []; recStart = Date.now();
+    rec.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
+    rec.start();
+    $('rec').classList.remove('hide');
+    recTimer = setTimeout(() => stopRecording(null, true), 60000);
+  } catch (e) { rec = null; setStatus('تعذّر التسجيل: ' + (e.message || e), 'err'); }
+}
+let recTarget = null;
+function stopRecording(targetId, auto) {
+  if (!rec) return;
+  clearTimeout(recTimer);
+  if (targetId) recTarget = targetId;
+  const r = rec; rec = null;
+  $('rec').classList.add('hide');
+  r.onstop = () => {
+    const type = r.mimeType || recMime || 'audio/webm';
+    const blob = new Blob(recChunks, { type });
+    const dur = Math.max(1, Math.round((Date.now() - recStart) / 1000));
+    const fr = new FileReader();
+    fr.onloadend = () => {
+      let data = String(fr.result || '');
+      if (!data.startsWith('data:audio/')) data = data.replace(/^data:[^;]*/, 'data:' + type.split(';')[0]);
+      if (socket && recTarget) socket.emit('upload-voice-note', { audio: data, targetId: recTarget, duration: dur });
+      recTarget = null;
+    };
+    fr.readAsDataURL(blob);
+  };
+  try { r.stop(); } catch (e) {}
+}
+function playNote(src) {
+  if (!src) return;
+  try {
+    voiceEl = voiceEl || new Audio();
+    voiceEl.muted = false; voiceEl.volume = 1;
+    voiceEl.src = src;
+    voiceEl.play().catch(() => { setStatus('اضغط على الصفحة ثم أعد تشغيل الرسالة', 'err'); $('unlock').classList.remove('hide'); });
+  } catch (e) {}
+}
+
+$('startBtn').addEventListener('click', start);
+$('code').addEventListener('input', e => { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); });
+$('code').addEventListener('keydown', e => { if (e.key === 'Enter') start(); });
+})();
+</script>
+</body>
+</html>

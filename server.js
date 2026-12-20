@@ -1,438 +1,448 @@
+'use strict';
+// Roblox external mic server v2
+// - /roblox is protected by MIC_API_KEY (when the env var is set)
+// - audio is P2P (WebRTC); the server only links peers that are allowed to hear each other
+// - positions/gains are computed here and sent privately to each socket (no codes / positions leak)
+// - 90s grace period so a backgrounded phone tab does not lock the player
 const express = require('express');
 const http = require('http');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 
+const PORT = process.env.PORT || 10000;
+const API_KEY = process.env.MIC_API_KEY || '';
+const MAX_DIST = 50;
+const LINK_ON = 62;
+const LINK_OFF = 78;
+const GRACE_MS = 90 * 1000;
+const STALE_USER_MS = 5 * 60 * 1000;
+const NOTE_TTL = 6 * 3600 * 1000;
+const NOTE_MAX_CHARS = 900000;
+const NOTE_TOTAL_MAX = 100 * 1024 * 1024;
+const NOTES_PER_USER = 25;
+
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: "*" } });
+const io = new Server(server, { maxHttpBufferSize: 1.5e6, pingInterval: 10000, pingTimeout: 30000 });
+app.use(express.json({ limit: '256kb' }));
 
-app.use(express.json({ limit: '10mb' }));
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+if (!API_KEY) log('WARN: MIC_API_KEY is not set -> /roblox is NOT protected');
+if (process.env.TURN_URL && !process.env.TURN_USERNAME) log('WARN: TURN_URL set but TURN_USERNAME missing');
 
-let codes = {};
-let users = {};
-let levels = {};
-let activeCalls = {};
-let radioChannels = {};
-let radioTalking = {};
-let voiceNotes = {};
-let pendingVoiceDeliveries = {};
+// ---------- helpers ----------
+const hits = new Map();
+function rate(key, limit, windowMs) {
+  const now = Date.now();
+  let h = hits.get(key);
+  if (!h || now > h.reset) { h = { n: 0, reset: now + windowMs }; hits.set(key, h); }
+  h.n++;
+  return h.n <= limit;
+}
+setInterval(() => { const now = Date.now(); for (const [k, h] of hits) if (now > h.reset) hits.delete(k); }, 60000);
 
+function authed(req) {
+  if (!API_KEY) return true;
+  const a = Buffer.from(String(req.get('x-api-key') || ''));
+  const b = Buffer.from(API_KEY);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+const str = (v, max) => String(v == null ? '' : v).slice(0, max);
+const uidOf = v => { const s = String(v == null ? '' : v); return /^\d{1,20}$/.test(s) ? s : null; };
+const fin = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+
+function iceServers() {
+  const list = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+  const raw = process.env.TURN_URL;
+  if (raw) {
+    const urls = raw.split(/[\s,]+/).filter(Boolean).map(u => /^turns?:/i.test(u) ? u : 'turn:' + u);
+    const e = { urls };
+    if (process.env.TURN_USERNAME) e.username = process.env.TURN_USERNAME;
+    if (process.env.TURN_CREDENTIAL) e.credential = process.env.TURN_CREDENTIAL;
+    list.push(e);
+  }
+  return list;
+}
+
+// ---------- state ----------
+const codes = {};   // code -> { userId, username, socketId, deviceId, mobile, everConnected, lastSeen }
+const users = {};   // userId -> code
+const state = {};   // userId -> { pos, jobId, ts }
+const levels = {};
+const muted = {};
+const activeCalls = {};
+const radioChannels = {};
+const radioTalking = {};
+const links = new Map(); // key -> { a, b } (socket ids)
+const notes = new Map(); // id -> { audio, owner, target, ts, size }
+const pending = {};  // userId -> [{ voiceId, targetId, duration }]
+let noteBytes = 0;
+
+const liveSock = e => (e && e.socketId) ? io.sockets.sockets.get(e.socketId) : null;
+const linkKey = (a, b) => a < b ? a + '|' + b : b + '|' + a;
+
+function connInfo(userId) {
+  const e = codes[users[userId]];
+  if (!e) return { connected: false, away: 0 };
+  if (liveSock(e)) return { connected: true, away: 0 };
+  const secs = e.everConnected ? Math.floor((Date.now() - e.lastSeen) / 1000) : 0;
+  if (e.everConnected && Date.now() - e.lastSeen < GRACE_MS) return { connected: true, away: secs };
+  return { connected: false, away: secs };
+}
+
+function removeLinksFor(socketId) {
+  for (const [key, l] of links) {
+    if (l.a === socketId || l.b === socketId) {
+      links.delete(key);
+      const other = l.a === socketId ? l.b : l.a;
+      const s = io.sockets.sockets.get(other);
+      if (s) s.emit('peer-remove', { id: socketId });
+    }
+  }
+}
+
+function endCallFor(userId) {
+  const other = activeCalls[userId];
+  delete activeCalls[userId];
+  if (other) delete activeCalls[other];
+}
+
+function expireCode(code, ev) {
+  const e = codes[code];
+  if (!e) return;
+  const s = liveSock(e);
+  if (s) {
+    removeLinksFor(s.id);
+    if (ev) s.emit(ev);
+    s.data.userId = null;
+    s.data.code = null;
+  }
+  delete codes[code];
+  if (users[e.userId] === code) delete users[e.userId];
+}
+
+function fullLeave(userId, ev) {
+  const code = users[userId];
+  if (code) expireCode(code, ev || 'force-disconnect');
+  delete users[userId];
+  delete state[userId];
+  delete levels[userId];
+  delete muted[userId];
+  delete radioChannels[userId];
+  delete radioTalking[userId];
+  delete pending[userId];
+  endCallFor(userId);
+}
+
+function computeNearby(group) {
+  const per = {};
+  const socketsInGroup = new Set();
+  const live = {};
+  for (const id of group) {
+    const s = liveSock(codes[users[id]]);
+    if (s) { live[id] = s; socketsInGroup.add(s.id); per[id] = []; }
+  }
+  const ids = Object.keys(live);
+  const want = new Map();
+  for (let i = 0; i < ids.length; i++) {
+    for (let j = i + 1; j < ids.length; j++) {
+      const A = ids[i], B = ids[j];
+      const pa = state[A] && state[A].pos, pb = state[B] && state[B].pos;
+      if (!pa || !pb) continue;
+      const dist = Math.hypot(pa.x - pb.x, pa.y - pb.y, pa.z - pb.z);
+      const call = activeCalls[A] === B || activeCalls[B] === A;
+      const sameRadio = !!radioChannels[A] && radioChannels[A] === radioChannels[B];
+      const key = linkKey(live[A].id, live[B].id);
+      const thr = links.has(key) ? LINK_OFF : LINK_ON;
+      if (!(dist < thr || call || sameRadio)) continue;
+      want.set(key, { a: live[A].id, b: live[B].id });
+      const mk = (me, other) => {
+        const radioTalk = sameRadio && !!radioTalking[other];
+        let g = 0, m = 'near';
+        if (call) { g = 1; m = 'call'; }
+        else if (radioTalk) { g = 1; m = 'radio'; }
+        else if (dist < MAX_DIST) { g = Math.pow(1 - dist / MAX_DIST, 1.3); m = 'near'; }
+        else if (sameRadio) { m = 'radio-idle'; }
+        if (muted[other]) g = 0;
+        per[me].push({ s: live[other].id, u: other, n: codes[users[other]].username, d: Math.round(dist), g: +g.toFixed(3), m, lv: +(levels[other] || 0).toFixed(2) });
+      };
+      mk(A, B);
+      mk(B, A);
+    }
+  }
+  // diff links among sockets of this group only
+  for (const [key, l] of links) {
+    if (socketsInGroup.has(l.a) && socketsInGroup.has(l.b) && !want.has(key)) {
+      links.delete(key);
+      const sa = io.sockets.sockets.get(l.a), sb = io.sockets.sockets.get(l.b);
+      if (sa) sa.emit('peer-remove', { id: l.b });
+      if (sb) sb.emit('peer-remove', { id: l.a });
+    }
+  }
+  for (const [key, l] of want) {
+    if (!links.has(key)) {
+      links.set(key, l);
+      const sa = io.sockets.sockets.get(l.a), sb = io.sockets.sockets.get(l.b);
+      if (sa) sa.emit('peer-add', { id: l.b, initiator: l.a < l.b });
+      if (sb) sb.emit('peer-add', { id: l.a, initiator: l.b < l.a });
+    }
+  }
+  for (const id of ids) {
+    live[id].emit('nearby', { o: per[id], ch: radioChannels[id] || 0, call: activeCalls[id] || 0, md: MAX_DIST });
+  }
+}
+
+function dropNote(id) {
+  const n = notes.get(id);
+  if (n) { noteBytes -= n.size; notes.delete(id); }
+}
+
+// ---------- Roblox endpoint ----------
 app.post('/roblox', (req, res) => {
-  const { action, code, userId, username, players, muted, targetId, channel, talking, voiceId } = req.body;
-  if (action === 'register') {
-    if (users[userId]) delete codes[users[userId]];
-    codes[code] = { userId, username, socketId: null, pos: { x: 0, y: 0, z: 0 } };
-    users[userId] = code;
-    levels[userId] = 0;
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'radio') {
-    if (channel && channel > 0) radioChannels[userId] = channel;
-    else { delete radioChannels[userId]; delete radioTalking[userId]; }
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'radio-talk') {
-    radioTalking[userId] = talking === true;
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'call-start') {
-    activeCalls[userId] = targetId;
-    activeCalls[targetId] = userId;
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'call-end') {
-    const other = activeCalls[userId];
-    delete activeCalls[userId];
-    if (other) delete activeCalls[other];
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'voice-record-start') {
-    const c = users[userId];
-    if (c && codes[c] && codes[c].socketId) io.to(codes[c].socketId).emit('start-voice-record');
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'voice-record-stop') {
-    const c = users[userId];
-    if (c && codes[c] && codes[c].socketId) io.to(codes[c].socketId).emit('stop-voice-record', { targetId });
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'voice-play') {
-    const c = users[userId];
-    const audioData = voiceNotes[voiceId];
-    if (c && codes[c] && codes[c].socketId && audioData) {
-      io.to(codes[c].socketId).emit('play-voice-note', { audio: audioData });
-    }
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'leave') {
-    const other = activeCalls[userId];
-    delete activeCalls[userId];
-    if (other) delete activeCalls[other];
-    delete radioChannels[userId];
-    delete radioTalking[userId];
-    const c = users[userId];
-    if (c && codes[c]) {
-      if (codes[c].socketId) io.to(codes[c].socketId).emit('force-disconnect');
-      delete codes[c];
-    }
-    delete users[userId];
-    delete levels[userId];
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'mute') {
-    const c = users[userId];
-    if (c && codes[c] && codes[c].socketId) io.to(codes[c].socketId).emit('set-mute', muted);
-    if (muted) levels[userId] = 0;
-    return res.json({ status: 'ok' });
-  }
-  if (action === 'update' && players) {
-    players.forEach(p => {
-      const c = users[p.userId];
-      if (c && codes[c]) codes[c].pos = p.pos;
-    });
-    io.emit('positions', { codes, activeCalls, radioChannels, radioTalking });
-    let connectedUsers = {};
-    for (let uId in users) {
-      const c = users[uId];
-      if (c && codes[c] && codes[c].socketId) connectedUsers[uId] = true;
-    }
-    let readyVoices = pendingVoiceDeliveries;
-    pendingVoiceDeliveries = {};
-    return res.json({ status: 'ok', levels: levels, connected: connectedUsers, readyVoices: readyVoices });
-  }
-  res.json({ status: 'unknown' });
-});
-const htmlPage = `<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>مايك روبلوكس الخارجي</title>
-<style>
-  body { font-family: sans-serif; background: #121212; color: white; text-align: center; padding: 20px; }
-  input[type="text"] { padding: 12px; font-size: 18px; border-radius: 8px; border: none; text-align: center; width: 220px; text-transform: uppercase; }
-  button { padding: 12px 24px; font-size: 18px; border-radius: 8px; border: none; background: #00b06f; color: white; cursor: pointer; margin-top: 10px; font-weight: bold; }
-  #status { margin-top: 15px; font-size: 15px; color: #aaa; }
-  #nearbyBox { max-width: 420px; margin: 25px auto 0; background: #1e1e1e; border-radius: 12px; padding: 15px; display: none; }
-  #nearbyBox h3 { margin: 0 0 12px; font-size: 16px; color: #00ff88; border-bottom: 1px solid #333; padding-bottom: 8px; }
-  .player-row { display: flex; align-items: center; justify-content: space-between; background: #2a2a2a; padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; }
-  .player-name { font-weight: bold; font-size: 14px; color: #fff; text-align: right; }
-  .player-dist { font-size: 11px; color: #aaa; display: block; }
-  .vol-control { display: flex; align-items: center; gap: 8px; }
-  input[type="range"] { width: 110px; accent-color: #00b06f; cursor: pointer; }
-  .vol-pct { font-size: 12px; width: 40px; text-align: left; color: #00ff88; font-weight: bold; }
-</style>
-</head>
-<body>
-  <h2>🎙️ المايك الخارجي للعبة</h2>
-  <p>أدخل الكود الذي ظهر لك داخل روبلوكس:</p>
-  <input type="text" id="codeInput" placeholder="مثال: A1B2C3" /><br>
-  <button id="joinBtn">تشغيل المايك والاتصال</button>
-  <div id="status">في انتظار إدخال الكود...</div>
-  <div id="nearbyBox">
-    <h3>👥 المتصلون معك (قرب / جوال / راديو)</h3>
-    <div id="nearbyList">لا يوجد أحد حالياً...</div>
-  </div>
-  <div id="audioContainer"></div>
-  <script src="/socket.io/socket.io.js"></script>
-  <script>
-    const socket = io();
-    let myCode = "";
-    let localStream;
-    let peers = {};
-    let audios = {};
-    let gainNodes = {};
-    let userVolumes = {};
-    let isMuted = false;
-    let audioContext;
-    let mediaRecorder = null;
-    let audioChunks = [];
-    let recordTargetId = null;
-    let recordStartTime = 0;
-    const MAX_DIST = 50;
-
-    document.getElementById('joinBtn').addEventListener('click', async () => {
-      myCode = document.getElementById('codeInput').value.trim().toUpperCase();
-      if (!myCode) return alert("اكتب الكود أولاً!");
-      try {
-        localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
-        document.getElementById('status').innerText = "جاري التحقق من الكود...";
-        socket.emit('join', myCode);
-        startAudioAnalyzer(localStream);
-      } catch (e) {
-        alert("لازم تسمح للمتصفح باستخدام المايكروفون!");
-      }
-    });
-
-    function startAudioAnalyzer(stream) {
-      const source = audioContext.createMediaStreamSource(stream);
-      const analyser = audioContext.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-      setInterval(() => {
-        if (!myCode || isMuted) {
-          socket.emit('voice-level', 0);
-          return;
+  if (!authed(req)) return res.status(401).json({ error: 'unauthorized' });
+  const ip = req.ip || 'x';
+  if (!rate('rb:' + ip, 60, 1000)) return res.status(429).json({ error: 'rate' });
+  const body = req.body || {};
+  const action = body.action;
+  try {
+    switch (action) {
+      case 'register': {
+        const code = str(body.code, 6).toUpperCase();
+        const uid = uidOf(body.userId);
+        if (!/^[A-Z0-9]{6}$/.test(code) || !uid) return res.status(400).json({ error: 'bad' });
+        const old = users[uid];
+        if (old && old !== code) expireCode(old, 'code-expired');
+        const ex = codes[code];
+        if (ex && ex.userId !== uid) return res.status(409).json({ error: 'code-taken' });
+        if (!ex) {
+          codes[code] = { userId: uid, username: str(body.username, 50), socketId: null, deviceId: null, mobile: !!body.mobile, everConnected: false, lastSeen: 0 };
+        } else {
+          ex.username = str(body.username, 50) || ex.username;
+          ex.mobile = !!body.mobile;
         }
-        analyser.getByteFrequencyData(dataArray);
-        let sum = 0;
-        for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-        let avg = sum / dataArray.length;
-        let level = Math.min(1, Math.max(0, (avg - 8) / 45));
-        socket.emit('voice-level', level);
-      }, 150);
-    }
-
-    socket.on('start-voice-record', () => {
-      if (!localStream) return;
-      audioChunks = [];
-      recordStartTime = Date.now();
-      mediaRecorder = new MediaRecorder(localStream);
-      mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
-      mediaRecorder.onstop = () => {
-        const dur = Math.max(1, Math.round((Date.now() - recordStartTime) / 1000));
-        const blob = new Blob(audioChunks, { type: 'audio/webm' });
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          socket.emit('upload-voice-note', { audio: reader.result, targetId: recordTargetId, duration: dur });
-        };
-        reader.readAsDataURL(blob);
-      };
-      mediaRecorder.start();
-      document.getElementById('status').innerText = "🔴 جاري تسجيل رسالة صوتية للواتساب...";
-    });
-
-    socket.on('stop-voice-record', (data) => {
-      recordTargetId = data.targetId;
-      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-        mediaRecorder.stop();
-        document.getElementById('status').innerText = "✅ متصل الآن! ارجع للعبة والعب (لا تقفل هذه الصفحة)";
+        users[uid] = code;
+        log('register', uid, code, body.mobile ? 'mobile' : '');
+        return res.json({ status: 'ok' });
       }
-    });
-
-    socket.on('play-voice-note', (data) => {
-      if (data && data.audio) {
-        const aud = new Audio(data.audio);
-        aud.play().catch(err => console.log(err));
+      case 'leave': {
+        const uid = uidOf(body.userId);
+        if (uid) { fullLeave(uid, 'force-disconnect'); log('leave', uid); }
+        return res.json({ status: 'ok' });
       }
-    });
-    socket.on('force-disconnect', () => {
-      if (localStream) localStream.getTracks().forEach(t => t.stop());
-      Object.values(peers).forEach(p => p.close());
-      peers = {}; audios = {}; gainNodes = {}; myCode = "";
-      document.getElementById('audioContainer').innerHTML = "";
-      document.getElementById('nearbyBox').style.display = "none";
-      document.getElementById('status').style.color = "#ff5555";
-      document.getElementById('status').innerText = "🔴 تم قطع الاتصال لأنك خرجت من اللعبة.";
-    });
-
-    socket.on('set-mute', (muted) => {
-      isMuted = muted;
-      if (localStream) {
-        localStream.getAudioTracks().forEach(t => t.enabled = !muted);
-        document.getElementById('status').innerText = muted ? "🔇 المايك مكتوم من اللعبة" : "✅ المايك مفتوح الآن!";
+      case 'mute': {
+        const uid = uidOf(body.userId);
+        if (!uid) return res.status(400).json({ error: 'bad' });
+        muted[uid] = !!body.muted;
+        const s = liveSock(codes[users[uid]]);
+        if (s) s.emit('set-mute', muted[uid]);
+        return res.json({ status: 'ok' });
       }
-    });
-
-    socket.on('joined', () => {
-      document.getElementById('status').style.color = "#00ff88";
-      document.getElementById('status').innerText = "✅ متصل الآن! ارجع للعبة والعب (لا تقفل هذه الصفحة)";
-      document.getElementById('nearbyBox').style.display = "block";
-      socket.emit('ready-for-peers');
-    });
-
-    socket.on('error-msg', (msg) => {
-      document.getElementById('status').style.color = "#ff5555";
-      document.getElementById('status').innerText = "❌ " + msg;
-    });
-
-    socket.on('user-joined', async (targetId) => {
-      const pc = createPeer(targetId);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      socket.emit('signal', { to: targetId, signal: offer });
-    });
-
-    socket.on('signal', async ({ from, signal }) => {
-      let pc = peers[from] || createPeer(from);
-      if (signal.type === 'offer') {
-        await pc.setRemoteDescription(new RTCSessionDescription(signal));
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        socket.emit('signal', { to: from, signal: answer });
-      } else if (signal.type === 'answer') {
-        await pc.setRemoteDescription(new RTCSessionDescription(signal));
-      } else if (signal.candidate) {
-        await pc.addIceCandidate(new RTCIceCandidate(signal));
+      case 'radio': {
+        const uid = uidOf(body.userId);
+        const ch = Math.floor(Number(body.channel) || 0);
+        if (!uid || ch < 0 || ch > 999) return res.status(400).json({ error: 'bad' });
+        if (ch) radioChannels[uid] = ch; else delete radioChannels[uid];
+        radioTalking[uid] = false;
+        return res.json({ status: 'ok' });
       }
-    });
-    function createPeer(targetId) {
-      const serverAddr = 'stun.l.' + 'google.com:19302';
-      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:' + serverAddr }] });
-      peers[targetId] = pc;
-      if (localStream) localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
-      pc.onicecandidate = e => { if (e.candidate) socket.emit('signal', { to: targetId, signal: e.candidate }); };
-      pc.ontrack = e => {
-        if (!audios[targetId]) {
-          const audio = document.createElement('audio');
-          audio.srcObject = e.streams[0];
-          audio.autoplay = true;
-          audio.playsInline = true;
-          audio.muted = true;
-          audios[targetId] = audio;
-          document.getElementById('audioContainer').appendChild(audio);
-          audio.play().catch(err => console.log(err));
-
-          const streamSource = audioContext.createMediaStreamSource(e.streams[0]);
-          const gainNode = audioContext.createGain();
-          gainNode.gain.value = 1.0;
-          streamSource.connect(gainNode);
-          gainNode.connect(audioContext.destination);
-          gainNodes[targetId] = gainNode;
+      case 'radio-talk': {
+        const uid = uidOf(body.userId);
+        if (!uid) return res.status(400).json({ error: 'bad' });
+        if (radioChannels[uid]) radioTalking[uid] = !!body.talking;
+        return res.json({ status: 'ok' });
+      }
+      case 'call-start': {
+        const a = uidOf(body.userId), b = uidOf(body.targetId);
+        if (!a || !b || a === b) return res.status(400).json({ error: 'bad' });
+        endCallFor(a); endCallFor(b);
+        activeCalls[a] = b; activeCalls[b] = a;
+        return res.json({ status: 'ok' });
+      }
+      case 'call-end': {
+        const a = uidOf(body.userId);
+        if (a) endCallFor(a);
+        return res.json({ status: 'ok' });
+      }
+      case 'voice-record-start': {
+        const s = liveSock(codes[users[uidOf(body.userId)]]);
+        if (s) s.emit('start-voice-record');
+        return res.json({ status: 'ok' });
+      }
+      case 'voice-record-stop': {
+        const s = liveSock(codes[users[uidOf(body.userId)]]);
+        if (s) s.emit('stop-voice-record', { targetId: uidOf(body.targetId) });
+        return res.json({ status: 'ok' });
+      }
+      case 'voice-play': {
+        const uid = uidOf(body.userId);
+        const s = liveSock(codes[users[uid]]);
+        const n = notes.get(str(body.voiceId, 64));
+        if (!s) return res.json({ status: 'ok' });
+        if (!n || (n.owner !== uid && n.target !== uid)) { s.emit('voice-missing'); return res.json({ status: 'ok' }); }
+        s.emit('play-voice-note', { audio: n.audio, id: str(body.voiceId, 64) });
+        return res.json({ status: 'ok' });
+      }
+      case 'update': {
+        const list = Array.isArray(body.players) ? body.players.slice(0, 120) : [];
+        const jobId = str(body.jobId, 64) || 'default';
+        const v2 = body.v === 2;
+        const now = Date.now();
+        const group = [], ids = [], unregistered = [];
+        for (const p of list) {
+          const id = uidOf(p && p.userId);
+          const x = fin(p && p.pos && p.pos.x), y = fin(p && p.pos && p.pos.y), z = fin(p && p.pos && p.pos.z);
+          if (!id || x === null || y === null || z === null) continue;
+          const st = state[id] || (state[id] = {});
+          st.pos = { x, y, z }; st.jobId = jobId; st.ts = now;
+          ids.push(id);
+          if (users[id]) group.push(id); else unregistered.push(id);
         }
-      };
-      return pc;
-    }
-    socket.on('positions', ({ codes: allCodes, activeCalls, radioChannels, radioTalking }) => {
-      const me = allCodes[myCode];
-      if (!me) {
-        Object.values(gainNodes).forEach(g => g.gain.value = 0);
-        return;
-      }
-      const listDiv = document.getElementById('nearbyList');
-      let currentNearbyIds = new Set();
-      const myRadio = radioChannels && radioChannels[me.userId];
-
-      for (let c in allCodes) {
-        if (c === myCode) continue;
-        const other = allCodes[c];
-        if (!other.socketId) continue;
-
-        const isOnCallWithMe = (activeCalls && activeCalls[me.userId] === other.userId);
-        const otherRadio = radioChannels && radioChannels[other.userId];
-        const isSameRadio = (myRadio && otherRadio && myRadio === otherRadio);
-        const isOtherTalkingOnRadio = isSameRadio && (radioTalking && radioTalking[other.userId] === true);
-
-        const dx = me.pos.x - other.pos.x;
-        const dy = me.pos.y - other.pos.y;
-        const dz = me.pos.z - other.pos.z;
-        const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
-
-        if (userVolumes[other.userId] === undefined) userVolumes[other.userId] = 1.0;
-
-        if (gainNodes[other.socketId]) {
-          const distFactor = (isOnCallWithMe || isOtherTalkingOnRadio) ? 1.0 : (dist >= MAX_DIST ? 0 : Math.max(0, 1 - (dist / MAX_DIST)));
-          gainNodes[other.socketId].gain.value = distFactor * userVolumes[other.userId];
+        computeNearby(group);
+        const connected = {}, away = {}, lv = {};
+        for (const id of ids) {
+          const ci = connInfo(id);
+          connected[id] = ci.connected;
+          if (ci.away > 0) away[id] = ci.away;
+          lv[id] = muted[id] ? 0 : (levels[id] || 0);
         }
-
-        if (dist < MAX_DIST || isOnCallWithMe || isSameRadio) {
-          currentNearbyIds.add(other.userId);
-          let row = document.getElementById('row-' + other.userId);
-          let statusTxt = 'يبعد ' + Math.round(dist) + 'm';
-          if (isOnCallWithMe) statusTxt = '📞 مكالمة جوال';
-          else if (isSameRadio) statusTxt = isOtherTalkingOnRadio ? '📻 يتحدث الآن #' + myRadio : '📻 راديو #' + myRadio;
-
-          if (!row) {
-            row = document.createElement('div');
-            row.className = 'player-row';
-            row.id = 'row-' + other.userId;
-
-            const nameDiv = document.createElement('div');
-            nameDiv.className = 'player-name';
-            nameDiv.textContent = '@' + other.username;
-
-            const distSpan = document.createElement('span');
-            distSpan.className = 'player-dist';
-            distSpan.id = 'dist-' + other.userId;
-            distSpan.textContent = statusTxt;
-            nameDiv.appendChild(distSpan);
-
-            const ctrlDiv = document.createElement('div');
-            ctrlDiv.className = 'vol-control';
-
-            const slider = document.createElement('input');
-            slider.type = 'range';
-            slider.min = '0';
-            slider.max = '2';
-            slider.step = '0.1';
-            slider.value = userVolumes[other.userId];
-
-            const pctSpan = document.createElement('span');
-            pctSpan.className = 'vol-pct';
-            pctSpan.id = 'pct-' + other.userId;
-            pctSpan.textContent = Math.round(userVolumes[other.userId] * 100) + '%';
-
-            slider.addEventListener('input', () => {
-              userVolumes[other.userId] = parseFloat(slider.value);
-              pctSpan.textContent = Math.round(slider.value * 100) + '%';
-            });
-
-            ctrlDiv.appendChild(slider);
-            ctrlDiv.appendChild(pctSpan);
-            row.appendChild(nameDiv);
-            row.appendChild(ctrlDiv);
-            listDiv.appendChild(row);
-          } else {
-            const distEl = document.getElementById('dist-' + other.userId);
-            if (distEl) distEl.textContent = statusTxt;
+        const readyVoices = {};
+        for (const id of ids) {
+          const q = pending[id];
+          if (q && q.length) {
+            readyVoices[id] = v2 ? q.splice(0) : q.splice(0).pop();
+            if (!q.length) delete pending[id];
           }
         }
+        return res.json({ status: 'ok', connected, away, levels: lv, readyVoices, unregistered });
       }
+      default:
+        return res.status(400).json({ error: 'unknown-action' });
+    }
+  } catch (e) {
+    log('roblox error', action, e && e.stack || e);
+    return res.status(500).json({ error: 'server' });
+  }
+});
 
-      Array.from(listDiv.children).forEach(child => {
-        if (child.id && child.id.startsWith('row-')) {
-          const uId = child.id.replace('row-', '');
-          if (!currentNearbyIds.has(uId)) child.remove();
-        }
-      });
-
-      let emptyMsg = document.getElementById('emptyMsg');
-      if (currentNearbyIds.size === 0) {
-        if (!emptyMsg) {
-          emptyMsg = document.createElement('div');
-          emptyMsg.id = 'emptyMsg';
-          emptyMsg.style.color = '#888';
-          emptyMsg.style.fontSize = '13px';
-          emptyMsg.textContent = 'لا يوجد أحد متصل بك حالياً...';
-          listDiv.appendChild(emptyMsg);
-        }
-      } else if (emptyMsg) {
-        emptyMsg.remove();
-      }
-    });
-  </script>
-</body>
-</html>`;
-
-app.get('/', (req, res) => res.send(htmlPage));
-
+// ---------- sockets ----------
 io.on('connection', (socket) => {
-  socket.on('join', (code) => {
-    if (!codes[code]) return socket.emit('error-msg', 'الكود غير صحيح أو منتهي! اطلب كود جديد من اللعبة.');
-    codes[code].socketId = socket.id;
-    socket.code = code;
-    socket.userId = codes[code].userId;
-    socket.emit('joined');
+  const ip = String(socket.handshake.headers['x-forwarded-for'] || socket.handshake.address || '').split(',')[0].trim();
+
+  socket.on('join', (data) => {
+    if (!rate('join:' + ip, 25, 60000)) return socket.emit('error-msg', 'محاولات كثيرة، انتظر دقيقة ثم حاول');
+    const code = str(typeof data === 'string' ? data : data && data.code, 6).trim().toUpperCase();
+    const deviceId = str(data && data.deviceId, 80) || socket.id;
+    const e = codes[code];
+    if (!e) return socket.emit('error-msg', 'الكود غير صحيح أو انتهى. ارجع للعبة وخذ كود جديد');
+    const cur = liveSock(e);
+    if (cur && cur.id !== socket.id) {
+      if (e.deviceId && e.deviceId !== deviceId) return socket.emit('error-msg', 'هذا الكود مستخدم من جهاز آخر');
+      removeLinksFor(cur.id);
+      cur.emit('replaced');
+      cur.data.userId = null; cur.data.code = null;
+      cur.disconnect(true);
+    }
+    if (e.deviceId && e.deviceId !== deviceId && !cur) {
+      // same code from a different device after the old one dropped: allow only after grace expired
+      if (e.everConnected && Date.now() - e.lastSeen < GRACE_MS) return socket.emit('error-msg', 'هذا الكود مستخدم من جهاز آخر');
+    }
+    e.socketId = socket.id;
+    e.deviceId = deviceId;
+    e.everConnected = true;
+    e.lastSeen = Date.now();
+    e.mobile = !!(data && data.mobile);
+    socket.data.code = code;
+    socket.data.userId = e.userId;
+    log('join', e.userId, e.mobile ? 'mobile' : 'pc');
+    socket.emit('joined', { userId: e.userId, username: e.username, ice: iceServers(), md: MAX_DIST, mute: !!muted[e.userId] });
   });
-  socket.on('voice-level', (lvl) => { if (socket.userId) levels[socket.userId] = lvl; });
-  socket.on('upload-voice-note', (data) => {
-    if (!socket.userId || !data || !data.audio) return;
-    const voiceId = 'v_' + Date.now() + '_' + Math.floor(Math.random() * 9999);
-    voiceNotes[voiceId] = data.audio;
-    pendingVoiceDeliveries[socket.userId] = { voiceId, targetId: data.targetId, duration: data.duration || 1 };
+
+  socket.on('voice-level', (lv) => {
+    const uid = socket.data.userId;
+    if (!uid) return;
+    const n = Number(lv);
+    levels[uid] = isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
   });
-  socket.on('ready-for-peers', () => socket.broadcast.emit('user-joined', socket.id));
-  socket.on('signal', (data) => io.to(data.to).emit('signal', { from: socket.id, signal: data.signal }));
+
+  socket.on('signal', (msg) => {
+    const uid = socket.data.userId;
+    if (!uid || !msg || typeof msg.to !== 'string') return;
+    if (!links.has(linkKey(socket.id, msg.to))) return;
+    let size = 0;
+    try { size = JSON.stringify(msg.data).length; } catch (e) { return; }
+    if (size > 20000) return;
+    const t = io.sockets.sockets.get(msg.to);
+    if (t) t.emit('signal', { from: socket.id, data: msg.data });
+  });
+
+  socket.on('peer-retry', (msg) => {
+    if (!socket.data.userId || !msg || typeof msg.id !== 'string') return;
+    const key = linkKey(socket.id, msg.id);
+    if (links.has(key)) {
+      links.delete(key);
+      const t = io.sockets.sockets.get(msg.id);
+      if (t) t.emit('peer-remove', { id: socket.id });
+    }
+  });
+
+  socket.on('upload-voice-note', (d) => {
+    const uid = socket.data.userId;
+    if (!uid || !d) return;
+    if (!rate('note:' + uid, 4, 10000)) return socket.emit('note-error', 'بطيء شوي');
+    const audio = typeof d.audio === 'string' ? d.audio : '';
+    const target = uidOf(d.targetId);
+    if (!target || !audio.startsWith('data:audio/') || audio.length > NOTE_MAX_CHARS) return socket.emit('note-error', 'الرسالة الصوتية طويلة');
+    const duration = Math.max(1, Math.min(120, Math.round(Number(d.duration) || 1)));
+    const id = 'v_' + crypto.randomBytes(9).toString('hex');
+    // per-user cap
+    const mine = [...notes.entries()].filter(([, n]) => n.owner === uid);
+    while (mine.length >= NOTES_PER_USER) { dropNote(mine.shift()[0]); }
+    notes.set(id, { audio, owner: uid, target, ts: Date.now(), size: audio.length });
+    noteBytes += audio.length;
+    while (noteBytes > NOTE_TOTAL_MAX && notes.size) { dropNote(notes.keys().next().value); }
+    (pending[uid] = pending[uid] || []).push({ voiceId: id, targetId: target, duration });
+    socket.emit('note-saved', { id });
+  });
+
   socket.on('disconnect', () => {
-    if (socket.code && codes[socket.code]) codes[socket.code].socketId = null;
-    if (socket.userId) levels[socket.userId] = 0;
+    removeLinksFor(socket.id);
+    const code = socket.data.code;
+    const e = code && codes[code];
+    if (e && e.socketId === socket.id) {
+      e.socketId = null;
+      e.lastSeen = Date.now();
+      levels[e.userId] = 0;
+      log('disconnect', e.userId);
+    }
   });
 });
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, '0.0.0.0', () => console.log('Server running on port ' + PORT));
-process.on('uncaughtException', (err) => console.error('خطأ غير متوقع:', err));
-process.on('unhandledRejection', (reason) => console.error('مشكلة في الاتصال:', reason));
+// ---------- housekeeping ----------
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, n] of notes) if (now - n.ts > NOTE_TTL) dropNote(id);
+  for (const uid of Object.keys(state)) {
+    if (now - (state[uid].ts || 0) > STALE_USER_MS) { log('stale user removed', uid); fullLeave(uid, 'force-disconnect'); }
+  }
+}, 60000);
+
+app.get('/health', (req, res) => res.json({ ok: true, users: Object.keys(users).length, sockets: io.engine.clientsCount, links: links.size, notes: notes.size }));
+
+const INDEX = path.join(__dirname, 'public', 'index.html');
+app.get('/', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.type('html').send(fs.readFileSync(INDEX, 'utf8'));
+});
+
+process.on('uncaughtException', (e) => log('uncaughtException', e && e.stack || e));
+process.on('unhandledRejection', (e) => log('unhandledRejection', e && e.stack || e));
+process.on('SIGTERM', () => {
+  log('SIGTERM');
+  io.emit('server-restart');
+  setTimeout(() => process.exit(0), 800);
+});
+
+server.listen(PORT, () => log('mic server v2 listening on', PORT));
