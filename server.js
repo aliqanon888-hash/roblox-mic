@@ -1,9 +1,10 @@
 'use strict';
-// Roblox external mic server v2
+// Roblox external mic server v2.1
 // - /roblox is protected by MIC_API_KEY (when the env var is set)
 // - audio is P2P (WebRTC); the server only links peers that are allowed to hear each other
 // - positions/gains are computed here and sent privately to each socket (no codes / positions leak)
 // - 90s grace period so a backgrounded phone tab does not lock the player
+// - voice notes can be fetched by Roblox (to be saved permanently) and replayed from Roblox's copy
 const express = require('express');
 const http = require('http');
 const path = require('path');
@@ -27,7 +28,7 @@ const app = express();
 app.set('trust proxy', 1);
 const server = http.createServer(app);
 const io = new Server(server, { maxHttpBufferSize: 1.5e6, pingInterval: 10000, pingTimeout: 30000 });
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '1.5mb' }));
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 if (!API_KEY) log('WARN: MIC_API_KEY is not set -> /roblox is NOT protected');
@@ -204,7 +205,7 @@ function dropNote(id) {
 app.post('/roblox', (req, res) => {
   if (!authed(req)) return res.status(401).json({ error: 'unauthorized' });
   const ip = req.ip || 'x';
-  if (!rate('rb:' + ip, 60, 1000)) return res.status(429).json({ error: 'rate' });
+  if (!rate('rb:' + ip, 80, 1000)) return res.status(429).json({ error: 'rate' });
   const body = req.body || {};
   const action = body.action;
   try {
@@ -276,14 +277,28 @@ app.post('/roblox', (req, res) => {
         if (s) s.emit('stop-voice-record', { targetId: uidOf(body.targetId) });
         return res.json({ status: 'ok' });
       }
+      case 'voice-fetch': {
+        // Roblox asks for the audio right after upload so it can save a permanent copy
+        const n = notes.get(str(body.voiceId, 64));
+        if (!n) return res.json({ status: 'ok', found: false });
+        return res.json({ status: 'ok', found: true, audio: n.audio, owner: n.owner, target: n.target });
+      }
       case 'voice-play': {
         const uid = uidOf(body.userId);
         const s = liveSock(codes[users[uid]]);
-        const n = notes.get(str(body.voiceId, 64));
-        if (!s) return res.json({ status: 'ok' });
-        if (!n || (n.owner !== uid && n.target !== uid)) { s.emit('voice-missing'); return res.json({ status: 'ok' }); }
-        s.emit('play-voice-note', { audio: n.audio, id: str(body.voiceId, 64) });
-        return res.json({ status: 'ok' });
+        const id = str(body.voiceId, 64);
+        if (!s) return res.json({ status: 'ok', found: true });
+        if (body.missing) { s.emit('voice-missing'); return res.json({ status: 'ok', found: false }); }
+        let audio = null;
+        if (typeof body.audio === 'string' && body.audio.startsWith('data:audio/') && body.audio.length <= NOTE_MAX_CHARS) {
+          audio = body.audio; // supplied by Roblox (permanent copy / admin playback)
+        } else {
+          const n = notes.get(id);
+          if (n && (n.owner === uid || n.target === uid)) audio = n.audio;
+        }
+        if (!audio) return res.json({ status: 'ok', found: false });
+        s.emit('play-voice-note', { audio, id });
+        return res.json({ status: 'ok', found: true });
       }
       case 'update': {
         const list = Array.isArray(body.players) ? body.players.slice(0, 120) : [];
@@ -445,4 +460,4 @@ process.on('SIGTERM', () => {
   setTimeout(() => process.exit(0), 800);
 });
 
-server.listen(PORT, () => log('mic server v2 listening on', PORT));
+server.listen(PORT, () => log('mic server v2.1 listening on', PORT));
