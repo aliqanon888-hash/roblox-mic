@@ -341,6 +341,7 @@ function removePeer(id) {
   if (!p) return;
   peers.delete(id);
   try { p.pc.close(); } catch (e) {}
+  if (p.fx) { p.fx.stop(); p.fx = null; }
   try { if (p.src) p.src.disconnect(); if (p.gain) p.gain.disconnect(); } catch (e) {}
   if (p.audio) { try { p.audio.pause(); p.audio.srcObject = null; p.audio.remove(); } catch (e) {} }
 }
@@ -359,12 +360,33 @@ function attachPlayback(p) {
       p.gain = audioCtx.createGain(); p.gain.gain.value = 0;
       p.an = audioCtx.createAnalyser(); p.an.fftSize = 512; p.buf = new Uint8Array(p.an.fftSize);
       p.src.connect(p.gain); p.gain.connect(audioCtx.destination); p.src.connect(p.an);
+      try { p.fx = radioFx(p.src); } catch (e) { p.fx = null; }
     } catch (e) { switchToElement(p); }
   } else { a.muted = false; }
   a.play().catch(() => { $('unlock').classList.remove('hide'); });
   applyGain(p);
 }
+// walkie-talkie voice: narrow band + crunch + light flutter
+let crunch = null;
+function radioFx(src) {
+  if (!crunch) {
+    crunch = new Float32Array(1024);
+    for (let i = 0; i < 1024; i++) { const x = i / 511.5 - 1; crunch[i] = Math.tanh(x * 5) * 0.8; }
+  }
+  const c = audioCtx, f = (type, freq, q) => { const n = c.createBiquadFilter(); n.type = type; n.frequency.value = freq; n.Q.value = q; return n; };
+  const hp = f('highpass', 480, 0.9), lp = f('lowpass', 2700, 1.1), mid = f('peaking', 1500, 1), lp2 = f('lowpass', 3200, 0.7);
+  mid.gain.value = 6;
+  const sh = c.createWaveShaper(); sh.curve = crunch;
+  const trem = c.createGain(); trem.gain.value = 0.88;
+  const lfo = c.createOscillator(), depth = c.createGain();
+  lfo.type = 'triangle'; lfo.frequency.value = 23; depth.gain.value = 0.12;
+  lfo.connect(depth); depth.connect(trem.gain); lfo.start();
+  const out = c.createGain(); out.gain.value = 0;
+  src.connect(hp); hp.connect(lp); lp.connect(mid); mid.connect(sh); sh.connect(lp2); lp2.connect(trem); trem.connect(out); out.connect(c.destination);
+  return { out, stop() { try { lfo.stop(); src.disconnect(hp); out.disconnect(); } catch (e) {} } };
+}
 function switchToElement(p) {
+  if (p.fx) { p.fx.stop(); p.fx = null; }
   p.mode = 'element';
   try { if (p.src) p.src.disconnect(); if (p.gain) p.gain.disconnect(); } catch (e) {}
   p.src = p.gain = p.an = null;
@@ -376,7 +398,11 @@ function applyGain(p) {
   const vol = (u && userVol[u] != null) ? userVol[u] : 1;
   const g = (u && userMute[u]) ? 0 : p.g * vol;
   if (p.mode === 'webaudio' && p.gain) {
-    try { p.gain.gain.setTargetAtTime(g, audioCtx.currentTime, 0.06); } catch (e) { p.gain.gain.value = g; }
+    const wet = !!p.fx && p.m === 'radio';
+    try {
+      p.gain.gain.setTargetAtTime(wet ? 0 : g, audioCtx.currentTime, wet ? 0.02 : 0.06);
+      if (p.fx) p.fx.out.gain.setTargetAtTime(wet ? g : 0, audioCtx.currentTime, 0.03);
+    } catch (e) { p.gain.gain.value = g; }
   } else if (p.audio) {
     if (p.fixedVol) { p.audio.muted = g < 0.06; return; }
     const v = Math.max(0, Math.min(1, g));
