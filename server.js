@@ -1,5 +1,5 @@
 'use strict';
-// Roblox external mic server v2.2
+// Roblox external mic server v2.3
 // - /roblox is protected by MIC_API_KEY (when the env var is set)
 // - audio is P2P (WebRTC); the server only links peers that are allowed to hear each other
 // - positions/gains are computed here and sent privately to each socket (no codes / positions leak)
@@ -301,7 +301,7 @@ app.post('/roblox', (req, res) => {
         const uid = uidOf(body.userId);
         const s = liveSock(codes[users[uid]]);
         const id = str(body.voiceId, 64);
-        if (!s) return res.json({ status: 'ok', found: true });
+        if (!s) return res.json({ status: 'ok', found: true, connected: false });
         if (body.missing) { s.emit('voice-missing'); return res.json({ status: 'ok', found: false }); }
         let audio = null;
         if (typeof body.audio === 'string' && body.audio.startsWith('data:audio/') && body.audio.length <= NOTE_MAX_CHARS) {
@@ -312,6 +312,7 @@ app.post('/roblox', (req, res) => {
         }
         if (!audio) return res.json({ status: 'ok', found: false });
         s.emit('play-voice-note', { audio, id });
+        log('voice-play', uid, id.slice(0, 8), audio.slice(5, 20), audio.length);
         return res.json({ status: 'ok', found: true });
       }
       case 'update': {
@@ -436,6 +437,12 @@ io.on('connection', (socket) => {
     socket.emit('note-saved', { id });
   });
 
+  socket.on('note-play-failed', (d) => {
+    const uid = socket.data.userId;
+    if (!uid || !rate('npf:' + uid, 5, 10000)) return;
+    log('voice-play FAILED', uid, str(d && d.id, 10), str(d && d.why, 120));
+  });
+
   socket.on('disconnect', () => {
     removeLinksFor(socket.id);
     const code = socket.data.code;
@@ -474,4 +481,4 @@ process.on('SIGTERM', () => {
   setTimeout(() => process.exit(0), 800);
 });
 
-server.listen(PORT, () => log('mic server v2.2 listening on', PORT));
+server.listen(PORT, () => log('mic server v2.3 listening on', PORT));
