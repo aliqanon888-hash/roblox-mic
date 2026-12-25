@@ -270,7 +270,7 @@ function connectSocket() {
   socket.on('nearby', onNearby);
   socket.on('start-voice-record', startRecording);
   socket.on('stop-voice-record', (d) => stopRecording(d && d.targetId));
-  socket.on('play-voice-note', (d) => playNote(d && d.audio));
+  socket.on('play-voice-note', (d) => playNote(d && d.audio, d && d.id));
   socket.on('voice-missing', () => setStatus('الرسالة الصوتية انتهت صلاحيتها.', 'err'));
   socket.on('note-error', (m) => setStatus(String(m), 'err'));
 }
@@ -489,25 +489,134 @@ function stopRecording(targetId, auto) {
     const type = r.mimeType || recMime || 'audio/webm';
     const blob = new Blob(recChunks, { type });
     const dur = Math.max(1, Math.round((Date.now() - recStart) / 1000));
-    const fr = new FileReader();
-    fr.onloadend = () => {
-      let data = String(fr.result || '');
-      if (!data.startsWith('data:audio/')) data = data.replace(/^data:[^;]*/, 'data:' + type.split(';')[0]);
-      if (socket && recTarget) socket.emit('upload-voice-note', { audio: data, targetId: recTarget, duration: dur });
-      recTarget = null;
-    };
-    fr.readAsDataURL(blob);
+    const target = recTarget;
+    recTarget = null;
+    if (!target) return;
+    const send = (data) => { if (socket) socket.emit('upload-voice-note', { audio: data, targetId: target, duration: dur }); };
+    // WAV plays on every phone / browser (mp4 / webm only play on some of them)
+    toWav(blob).then(send).catch((e) => {
+      console.warn('wav', e);
+      const fr = new FileReader();
+      fr.onloadend = () => {
+        let data = String(fr.result || '');
+        if (!data.startsWith('data:audio/')) data = data.replace(/^data:[^;]*/, 'data:' + type.split(';')[0]);
+        send(data);
+      };
+      fr.readAsDataURL(blob);
+    });
   };
   try { r.stop(); } catch (e) {}
 }
-function playNote(src) {
+// ---- WAV: 16-bit 16k for short notes, 8k for longer ones, mu-law for the longest (size limit) ----
+const decode = (ab) => new Promise((ok, no) => {
+  if (!audioCtx) return no(new Error('no audio'));
+  const p = audioCtx.decodeAudioData(ab, ok, no);
+  if (p && p.then) p.then(ok, no);
+});
+function muLaw(v) {
+  let s = Math.max(-32635, Math.min(32635, v | 0));
+  const sign = s < 0 ? 0x80 : 0;
+  if (s < 0) s = -s;
+  s += 132;
+  let e = 7;
+  for (let m = 0x4000; e > 0 && !(s & m); m >>= 1) e--;
+  return ~(sign | (e << 4) | ((s >> (e + 3)) & 15)) & 255;
+}
+function unMuLaw(u) {
+  u = ~u & 255;
+  const t = ((((u & 15) << 3) + 132) << ((u >> 4) & 7)) - 132;
+  return (u & 0x80) ? -t : t;
+}
+function encodeWav(samples, from) {
+  const secs = samples.length / from;
+  const rate = secs <= 19 ? 16000 : 8000, mu = secs > 38;
+  const step = from / rate, n = Math.floor(samples.length / step), bytes = mu ? 1 : 2;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) { const v = Math.abs(samples[i]); if (v > peak) peak = v; }
+  const gain = peak > 0.01 ? Math.min(4, 0.9 / peak) : 1; // quiet mics become audible
+  const buf = new ArrayBuffer(44 + n * bytes), d = new DataView(buf);
+  const w = (o, t) => { for (let i = 0; i < t.length; i++) d.setUint8(o + i, t.charCodeAt(i)); };
+  w(0, 'RIFF'); d.setUint32(4, 36 + n * bytes, true); w(8, 'WAVEfmt '); d.setUint32(16, 16, true);
+  d.setUint16(20, mu ? 7 : 1, true); d.setUint16(22, 1, true); d.setUint32(24, rate, true); d.setUint32(28, rate * bytes, true);
+  d.setUint16(32, bytes, true); d.setUint16(34, bytes * 8, true); w(36, 'data'); d.setUint32(40, n * bytes, true);
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * step), b = Math.max(a + 1, Math.min(samples.length, Math.floor((i + 1) * step)));
+    let sum = 0;
+    for (let k = a; k < b; k++) sum += samples[k];
+    const v = Math.max(-1, Math.min(1, sum / (b - a) * gain)) * 32767;
+    if (mu) d.setUint8(44 + i, muLaw(v)); else d.setInt16(44 + i * 2, v, true);
+  }
+  return buf;
+}
+function decodeWav(buf) { // our own notes: no codec needed at all
+  const d = new DataView(buf);
+  const f = d.getUint16(20, true), rate = d.getUint32(24, true);
+  if (d.getUint32(36, false) !== 0x64617461 || (f !== 1 && f !== 7)) return null;
+  const n = f === 7 ? buf.byteLength - 44 : (buf.byteLength - 44) >> 1;
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = (f === 7 ? unMuLaw(d.getUint8(44 + i)) : d.getInt16(44 + i * 2, true)) / 32768;
+  return { samples: out, rate };
+}
+async function toWav(blob) {
+  const ab = await blob.arrayBuffer();
+  const b = await decode(ab);
+  if (!b.length) throw new Error('empty');
+  const bytes = new Uint8Array(encodeWav(b.getChannelData(0), b.sampleRate));
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return 'data:audio/wav;base64,' + btoa(s);
+}
+let noteSrc = null, noteSeq = 0;
+function noteFailed(id, why) {
+  setStatus('ما قدر الجهاز يشغل الفويس: ' + why, 'err');
+  if (socket) socket.emit('note-play-failed', { id, why: String(why).slice(0, 120) });
+}
+async function playNote(src, id) {
   if (!src) return;
+  const seq = ++noteSeq;
+  try { if (noteSrc) noteSrc.stop(); } catch (e) {}
+  noteSrc = null;
+  try { if (voiceEl) voiceEl.pause(); } catch (e) {}
+  let why = '';
+  // 1) web audio (already unlocked because the mic is on)
+  try {
+    if (audioCtx.state !== 'running') await Promise.race([audioCtx.resume(), new Promise(r => setTimeout(r, 800))]);
+    if (audioCtx.state !== 'running') throw new Error('audio locked');
+    const bin = atob(src.slice(src.indexOf(',') + 1));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    let buf = null;
+    const wav = src.startsWith('data:audio/wav') ? decodeWav(bytes.buffer) : null;
+    if (wav) {
+      buf = audioCtx.createBuffer(1, Math.max(1, wav.samples.length), wav.rate);
+      buf.getChannelData(0).set(wav.samples);
+    } else buf = await decode(bytes.buffer);
+    if (seq !== noteSeq) return;
+    noteSrc = audioCtx.createBufferSource();
+    noteSrc.buffer = buf;
+    noteSrc.connect(audioCtx.destination);
+    noteSrc.onended = () => { if (seq === noteSeq) setStatus('', ''); };
+    noteSrc.start();
+    setStatus('🔊 جاري تشغيل رسالة صوتية…', 'ok');
+    return;
+  } catch (e) { why = e && (e.message || e.name) || 'decode'; }
+  if (seq !== noteSeq) return;
+  // 2) plain <audio>
   try {
     voiceEl = voiceEl || new Audio();
     voiceEl.muted = false; voiceEl.volume = 1;
     voiceEl.src = src;
-    voiceEl.play().catch(() => { setStatus('اضغط على الصفحة ثم أعد تشغيل الرسالة', 'err'); $('unlock').classList.remove('hide'); });
-  } catch (e) {}
+    await voiceEl.play();
+    setStatus('🔊 جاري تشغيل رسالة صوتية…', 'ok');
+  } catch (e) {
+    if (seq !== noteSeq) return;
+    if (e && e.name === 'NotAllowedError') {
+      setStatus('اضغط على الصفحة عشان يشتغل الفويس', 'err');
+      $('unlock').classList.remove('hide');
+      document.addEventListener('click', () => playNote(src, id), { once: true });
+    }
+    noteFailed(id, why + ' / ' + (e && e.name));
+  }
 }
 
 $('startBtn').addEventListener('click', start);
