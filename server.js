@@ -1,10 +1,11 @@
 'use strict';
-// Roblox external mic server v2.1
+// Roblox external mic server v2.2
 // - /roblox is protected by MIC_API_KEY (when the env var is set)
 // - audio is P2P (WebRTC); the server only links peers that are allowed to hear each other
 // - positions/gains are computed here and sent privately to each socket (no codes / positions leak)
 // - 90s grace period so a backgrounded phone tab does not lock the player
 // - voice notes can be fetched by Roblox (to be saved permanently) and replayed from Roblox's copy
+// - every player has his own radio volume (the slider on the in-game radio)
 const express = require('express');
 const http = require('http');
 const path = require('path');
@@ -77,6 +78,7 @@ const muted = {};
 const activeCalls = {};
 const radioChannels = {};
 const radioTalking = {};
+const radioVolume = {}; // userId -> 0..1.5 (1 = normal)
 const links = new Map(); // key -> { a, b } (socket ids)
 const notes = new Map(); // id -> { audio, owner, target, ts, size }
 const pending = {};  // userId -> [{ voiceId, targetId, duration }]
@@ -134,6 +136,7 @@ function fullLeave(userId, ev) {
   delete muted[userId];
   delete radioChannels[userId];
   delete radioTalking[userId];
+  delete radioVolume[userId];
   delete pending[userId];
   endCallFor(userId);
 }
@@ -162,11 +165,15 @@ function computeNearby(group) {
       want.set(key, { a: live[A].id, b: live[B].id });
       const mk = (me, other) => {
         const radioTalk = sameRadio && !!radioTalking[other];
-        let g = 0, m = 'near';
+        const near = dist < MAX_DIST ? Math.pow(1 - dist / MAX_DIST, 1.3) : 0;
+        let g = near, m = 'near';
         if (call) { g = 1; m = 'call'; }
-        else if (radioTalk) { g = 1; m = 'radio'; }
-        else if (dist < MAX_DIST) { g = Math.pow(1 - dist / MAX_DIST, 1.3); m = 'near'; }
-        else if (sameRadio) { m = 'radio-idle'; }
+        else if (radioTalk) {
+          // the slider only changes the radio: someone standing next to you is still heard normally
+          const v = radioVolume[me];
+          g = Math.max(near, v === undefined ? 1 : v);
+          m = 'radio';
+        } else if (!near && sameRadio) { m = 'radio-idle'; }
         if (muted[other]) g = 0;
         per[me].push({ s: live[other].id, u: other, n: codes[users[other]].username, d: Math.round(dist), g: +g.toFixed(3), m, lv: +(levels[other] || 0).toFixed(2) });
       };
@@ -253,6 +260,13 @@ app.post('/roblox', (req, res) => {
         const uid = uidOf(body.userId);
         if (!uid) return res.status(400).json({ error: 'bad' });
         if (radioChannels[uid]) radioTalking[uid] = !!body.talking;
+        return res.json({ status: 'ok' });
+      }
+      case 'radio-volume': {
+        const uid = uidOf(body.userId);
+        const v = fin(body.volume);
+        if (!uid || v === null) return res.status(400).json({ error: 'bad' });
+        radioVolume[uid] = Math.max(0, Math.min(1.5, v));
         return res.json({ status: 'ok' });
       }
       case 'call-start': {
@@ -460,4 +474,4 @@ process.on('SIGTERM', () => {
   setTimeout(() => process.exit(0), 800);
 });
 
-server.listen(PORT, () => log('mic server v2.1 listening on', PORT));
+server.listen(PORT, () => log('mic server v2.2 listening on', PORT));
