@@ -1,1 +1,434 @@
-sha256:3fe8c50622ba079ccd527d8fefb0faa3436f8a2a47afda9833ea8161ed68ccae:/home/claude/v/bot/clone/discord.js
+'use strict';
+// Discord <-> map ranks. Runs only when DISCORD_TOKEN is set, so the mic server is never affected by it.
+// - no extra packages: small REST + gateway client
+// - POST /gov (same key as /roblox) is used by the map
+// - the bot creates the ministry roles, links accounts with a code and keeps the ranks in sync
+const API = process.env.DISCORD_API_BASE || 'https://discord.com/api/v10';
+const TOKEN = (process.env.DISCORD_TOKEN || '').trim().replace(/^Bot\s+/i, '');
+const WS = globalThis.WebSocket || require('ws');
+const PERMS = String((1n << 28n) | (1n << 10n) | (1n << 11n)); // manage roles, view, send
+
+// ranks, lowest first: the order must be the same as GovConfig.GRADES in the map
+const GRADES = {
+  police: ['جندي', 'جندي أول', 'عريف', 'وكيل رقيب', 'رقيب', 'رقيب أول', 'رئيس رقباء', 'ملازم', 'ملازم أول', 'نقيب', 'رائد', 'مقدم', 'عقيد', 'عميد', 'لواء', 'فريق', 'فريق أول'],
+  ems: ['مسعف', 'دكتور', 'نائب وزير الصحة', 'وزير الصحة'],
+  justice: ['محامي', 'مدعي عام', 'قاضي'],
+};
+const ORDER = ['police', 'ems', 'justice'];
+// what the bot creates, top to bottom
+const LAYOUT = [
+  { head: '━━━ 🛡️ وزارة الداخلية ━━━' },
+  { sector: 'police', name: 'TB | 🛡️ وزارة الداخلية', color: 0x2f6fe0, hoist: true },
+  { rank: ['police', 17], name: 'TB | ⚔️⭐⭐ فريق أول', color: 0xf1c40f },
+  { rank: ['police', 16], name: 'TB | ⚔️⭐ فريق', color: 0xe8b30c },
+  { rank: ['police', 15], name: 'TB | ⚔️ لواء', color: 0xd9a10a },
+  { rank: ['police', 14], name: 'TB | 👑⭐⭐⭐ عميد', color: 0xe74c3c },
+  { rank: ['police', 13], name: 'TB | 👑⭐⭐ عقيد', color: 0xd64333 },
+  { rank: ['police', 12], name: 'TB | 👑⭐ مقدم', color: 0xc43a2b },
+  { rank: ['police', 11], name: 'TB | 👑 رائد', color: 0xb13224 },
+  { rank: ['police', 10], name: 'TB | ⭐⭐⭐ نقيب', color: 0x9e2b1f },
+  { rank: ['police', 9], name: 'TB | ⭐⭐ ملازم أول', color: 0x2ecc71 },
+  { rank: ['police', 8], name: 'TB | ⭐ ملازم', color: 0x27ae60 },
+  { head: '━━━ 🎖️ الأفراد ━━━' },
+  { rank: ['police', 7], name: 'TB | 🎖️ رئيس رقباء', color: 0x8fa9c9 },
+  { rank: ['police', 6], name: 'TB | 🎖️ رقيب أول', color: 0x829dbf },
+  { rank: ['police', 5], name: 'TB | 🎖️ رقيب', color: 0x7591b5 },
+  { rank: ['police', 4], name: 'TB | 🔹 وكيل رقيب', color: 0x6985ab },
+  { rank: ['police', 3], name: 'TB | 🔹 عريف', color: 0x5d79a0 },
+  { rank: ['police', 2], name: 'TB | 🔹 جندي أول', color: 0x526d94 },
+  { rank: ['police', 1], name: 'TB | 🔹 جندي', color: 0x486288 },
+  { head: '━━━ 🚑 وزارة الصحة ━━━' },
+  { sector: 'ems', name: 'TB | 🚑 وزارة الصحة', color: 0xe13c46, hoist: true },
+  { rank: ['ems', 4], name: 'TB | 🏥 وزير الصحة', color: 0xff5964 },
+  { rank: ['ems', 3], name: 'TB | 🏥 نائب وزير الصحة', color: 0xf07178 },
+  { rank: ['ems', 2], name: 'TB | 🩺 دكتور', color: 0xf5a3a8 },
+  { rank: ['ems', 1], name: 'TB | 🚑 مسعف', color: 0xf9c6c9 },
+  { head: '━━━ ⚖️ وزارة العدل ━━━' },
+  { sector: 'justice', name: 'TB | ⚖️ وزارة العدل', color: 0xd6a032, hoist: true },
+  { rank: ['justice', 3], name: 'TB | 👨‍⚖️ قاضي', color: 0xe6bd62 },
+  { rank: ['justice', 2], name: 'TB | 📜 مدعي عام', color: 0xcfa45a },
+  { rank: ['justice', 1], name: 'TB | 💼 محامي', color: 0xb98f4c },
+];
+
+// "TB | ⚔️⭐ فريق أول" -> "فريق اول": the symbols and colours can be changed freely in Discord
+const norm = s => String(s).split('|').pop().replace(/[^\u0621-\u064A ]/g, ' ').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/\s+/g, ' ').trim();
+const byName = new Map();
+for (const s of ORDER) GRADES[s].forEach((n, i) => byName.set(norm(n), { s, g: i + 1 }));
+for (const x of LAYOUT) if (x.sector) byName.set(norm(x.name), { s: x.sector, g: 0 });
+
+module.exports = function attach(app, h) {
+  const { authed, rate, log, str, uidOf } = h;
+  const D = { app: null, guild: null, guilds: new Set(), ready: false, user: null };
+  const codes = new Map();   // code -> { uid, name, exp }
+  const linked = new Map();  // roblox uid -> { d, tag, exp }   waiting for the map to pick it up
+  const unlinked = new Map(); // discord id -> exp
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // ---------- REST ----------
+  async function rest(method, path, body, reason) {
+    for (let i = 0; i < 6; i++) {
+      const headers = { Authorization: 'Bot ' + TOKEN, 'User-Agent': 'DiscordBot (roblox-mic, 1.0)' };
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (reason) headers['X-Audit-Log-Reason'] = encodeURIComponent(reason);
+      const r = await fetch(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+      if (r.status === 429) {
+        const j = await r.json().catch(() => ({}));
+        await sleep(Math.min(30, Number(j.retry_after) || 1) * 1000 + 100);
+        continue;
+      }
+      if (r.status >= 500) { await sleep(700 * (i + 1)); continue; }
+      const text = await r.text();
+      const j = text ? JSON.parse(text) : null;
+      if (!r.ok) { const e = new Error('discord ' + r.status + ' ' + (j && j.message)); e.status = r.status; e.code = j && j.code; throw e; }
+      return j;
+    }
+    throw new Error('discord: too many retries');
+  }
+
+  // ---------- roles ----------
+  let rolesAt = 0, rolesP = null, table = null;
+  function roles(force) {
+    if (!force && rolesP && Date.now() - rolesAt < 30000) return rolesP;
+    rolesAt = Date.now();
+    rolesP = rest('GET', `/guilds/${D.guild}/roles`).then(list => {
+      list.sort((a, b) => b.position - a.position);
+      table = { list, info: new Map(), rank: {}, sector: {} }; // info: role id -> { s, g }
+      for (const s of ORDER) table.rank[s] = {};
+      for (const r of list) {
+        const x = !r.managed && byName.get(norm(r.name));
+        if (!x) continue;
+        if (x.g === 0) { if (!table.sector[x.s]) { table.sector[x.s] = r.id; table.info.set(r.id, x); } }
+        else if (!table.rank[x.s][x.g]) { table.rank[x.s][x.g] = r.id; table.info.set(r.id, x); }
+      }
+      return table;
+    });
+    rolesP.catch(() => { rolesP = null; });
+    return rolesP;
+  }
+  const members = new Map(); // id -> { at, m }
+  async function member(id, force) {
+    const c = members.get(id);
+    if (!force && c && Date.now() - c.at < 12000) return c.m;
+    let m;
+    try { m = await rest('GET', `/guilds/${D.guild}/members/${id}`); } catch (e) {
+      if (e.status === 404 && (e.code === 10007 || e.code === 10013)) m = null; else throw e;
+    }
+    members.set(id, { at: Date.now(), m });
+    return m;
+  }
+  // one rank for a member. last = the sector he already has in the map (a newly given sector wins)
+  function best(m, t, last) {
+    const top = {};
+    for (const id of (m && m.roles) || []) { const x = t.info.get(id); if (x && x.g > 0 && x.g > (top[x.s] || 0)) top[x.s] = x.g; }
+    const have = ORDER.filter(s => top[s]);
+    if (!have.length) return null;
+    const s = have.find(x => x !== last) || have[0];
+    return { s, g: top[s] };
+  }
+  // keep only this rank (and its ministry role); every other role of the member stays as it is
+  async function setRank(id, want, m, t) {
+    const keep = m.roles.filter(r => !t.info.has(r));
+    if (want) {
+      const r = t.rank[want.s][want.g];
+      if (!r) return false;
+      keep.push(r);
+      if (t.sector[want.s]) keep.push(t.sector[want.s]);
+    }
+    const a = [...new Set(keep)].sort().join(), b = [...m.roles].sort().join();
+    if (a === b) return true;
+    const x = await rest('PATCH', `/guilds/${D.guild}/members/${id}`, { roles: [...new Set(keep)] }, 'map rank');
+    members.set(id, { at: Date.now(), m: x && x.roles ? x : { ...m, roles: [...new Set(keep)] } });
+    return true;
+  }
+
+  let building = false;
+  async function build() {
+    if (building) return 'الرتب تنشئ الحين، انتظر شوي';
+    building = true;
+    try {
+      let t = await roles(true);
+      const names = new Set(t.list.map(r => r.name));
+      const ids = [];
+      let made = 0;
+      for (const x of LAYOUT) {
+        let id = x.head ? (t.list.find(r => r.name === x.head) || {}).id : x.sector ? t.sector[x.sector] : t.rank[x.rank[0]][x.rank[1]];
+        if (!id && !(x.head && names.has(x.head))) {
+          const r = await rest('POST', `/guilds/${D.guild}/roles`, { name: x.head || x.name, permissions: '0', color: x.color || 0, hoist: !!x.hoist, mentionable: false }, 'ministry roles');
+          id = r.id;
+          made++;
+        }
+        if (id) ids.push(id);
+      }
+      // place the block just above the gangs roles, or under the bot when they are not found
+      t = await roles(true);
+      const me = await rest('GET', `/guilds/${D.guild}/members/${D.user}`);
+      const topPos = Math.max(0, ...t.list.filter(r => me.roles.includes(r.id)).map(r => r.position));
+      let moved = true;
+      if (made) {
+        const mine = t.list.filter(r => r.id !== D.guild && r.position < topPos); // high -> low
+        const block = ids.filter(i => mine.some(r => r.id === i));
+        const rest_ = mine.filter(r => !block.includes(r.id)).map(r => r.id);
+        const gang = mine.find(r => /gangs?\s*manager/i.test(r.name) && !block.includes(r.id));
+        const at = gang ? rest_.indexOf(gang.id) : 0;
+        rest_.splice(at, 0, ...block);
+        const n = rest_.length;
+        try { await rest('PATCH', `/guilds/${D.guild}/roles`, rest_.map((id, i) => ({ id, position: n - i })), 'ministry roles'); } catch (e) { moved = false; log('discord: positions', e.message); }
+        await roles(true);
+      }
+      return made ? `تم إنشاء ${made} رتبة ✅\nأي عضو مربوط تعطيه رتبة منها توصله بالماب خلال دقيقة.` + (moved ? '' : '\nما قدرت أرتبها، ارفع رتبة البوت فوق بإعدادات السيرفر.') : 'كل الرتب موجودة من قبل ✅';
+    } finally { building = false; }
+  }
+
+  // ---------- list of linked players ----------
+  // the map keeps the real list; this copy is only in memory and the map sends it again after a restart
+  const dir = new Map();   // roblox uid -> { d, n: character, u: roblox username }
+  let dirReady = false;
+  const users = new Map(); // discord id -> { at, u: username, g: display name }
+  const PAGE = 10;
+  const plain = v => String(v || '').normalize('NFKC').toLowerCase().replace(/[\u064B-\u0652\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/\s+/g, ' ').trim();
+  const safe = v => String(v || '؟').replace(/([\\*_`~|<>@#\[\]()])/g, '\\$1');
+  const code_ = v => '`' + String(v || '؟').replace(/`/g, '') + '`';
+  async function lookup(ids) { // fills in the Discord usernames
+    const q = ids.filter(d => !users.has(d) || Date.now() - users.get(d).at > 6 * 3600000);
+    const work = async () => {
+      for (let d; (d = q.shift());) {
+        try {
+          let u;
+          try { u = (await rest('GET', `/guilds/${D.guild}/members/${d}`)).user; } catch (e) { if (e.status !== 404) throw e; u = await rest('GET', `/users/${d}`); }
+          users.set(d, { at: Date.now(), u: u.username, g: u.global_name || '' });
+        } catch (e) { if (e.status === 404) users.set(d, { at: Date.now(), u: '', g: '' }); else log('discord: user', e.message); }
+      }
+    };
+    await Promise.all([work(), work(), work(), work()]);
+  }
+  async function listPage(page, query) {
+    const q = plain(query).replace(/^@/, ''), id = (String(query).match(/^<@!?(\d+)>$/) || [])[1];
+    let all = [...dir].map(([uid, x]) => ({ uid, ...x }));
+    if (q) {
+      // up to 10 minutes of answers are allowed after a deferred reply; 20 seconds is enough for the names
+      await Promise.race([lookup([...new Set(all.map(x => x.d))]), sleep(20000)]);
+      all = all.filter(x => {
+        const u = users.get(x.d) || {};
+        return id ? x.d === id : x.d === q || x.uid === q || [x.n, x.u, u.u, u.g].some(v => plain(v).includes(q));
+      });
+    }
+    all.sort((a, b) => plain(a.n || a.u).localeCompare(plain(b.n || b.u), 'ar'));
+    const pages = Math.max(1, Math.ceil(all.length / PAGE));
+    page = Math.min(Math.max(0, page | 0), pages - 1);
+    const show = all.slice(page * PAGE, page * PAGE + PAGE);
+    await Promise.race([lookup(show.map(x => x.d)), sleep(20000)]);
+    const lines = show.map((x, k) => {
+      const u = users.get(x.d);
+      return `**${page * PAGE + k + 1}. ${safe(x.n || 'بدون شخصية')}**\n🎮 روبلوكس: ${code_(x.u)}\n💬 ديسكورد: ${u && u.u ? code_(u.u) + ' · ' : ''}<@${x.d}>`;
+    });
+    const none = !dirReady ? 'اللائحة ما وصلت من الماب للحين. خل أحد يدخل الماب، وجرب بعد دقيقة.' : q ? 'ما لقيت أحد بهالاسم.' : 'ما فيه أحد رابط حسابه للحين.';
+    const b = (label, p, off) => ({ type: 2, style: 2, label, custom_id: `dl:${p}:${query}`, disabled: off });
+    const row = [b('السابق', page - 1, page <= 0), b('التالي', page + 1, page >= pages - 1), { type: 2, style: 1, label: 'بحث', emoji: { name: '🔎' }, custom_id: 'dlfind' }];
+    if (q) row.push({ type: 2, style: 2, label: 'عرض الكل', custom_id: 'dlall' });
+    return {
+      embeds: [{ title: q ? `🔎 نتائج البحث: ${safe(query)}` : '🔗 المربوطين بالماب', color: 0x793de6, description: lines.join('\n\n') || none, footer: { text: `العدد: ${all.length} · صفحة ${page + 1} من ${pages}` } }],
+      components: [{ type: 1, components: row }], allowed_mentions: { parse: [] },
+    };
+  }
+  async function showList(i, type, page, query) {
+    await reply(i, type, type === 5 ? { flags: 64 } : undefined);
+    let data;
+    try { data = await listPage(page, String(query || '').replace(/\s+/g, ' ').trim().slice(0, 40)); } catch (e) { log('discord: list', e.message); data = { content: 'صار خطأ، جرب مرة ثانية.' }; }
+    return rest('PATCH', `/webhooks/${D.app}/${i.token}/messages/@original`, data);
+  }
+
+  // ---------- commands ----------
+  const COMMANDS = [
+    { name: 'ربط', description: 'اربط حسابك بالماب بالكود اللي يطلع لك من F1', options: [{ type: 3, name: 'الكود', description: 'الكود من داخل الماب', required: true, min_length: 6, max_length: 10 }] },
+    { name: 'فك-الربط', description: 'يفك ربط حسابك بالماب' },
+    { name: 'انشاء-الرتب', description: 'ينشئ رتب الوزارات (للإدارة)', default_member_permissions: String(1n << 28n) },
+    { name: 'لوحة-الربط', description: 'يرسل لوحة ربط الحساب بهالروم (للإدارة)', default_member_permissions: String(1n << 28n) },
+    { name: 'المربوطين', description: 'لائحة كل اللي رابطين حساباتهم بالماب مع بحث (للإدارة)', default_member_permissions: String(1n << 28n), options: [{ type: 3, name: 'بحث', description: 'اسم شخصية أو يوزر روبلوكس أو يوزر ديسكورد', required: false, max_length: 40 }] },
+  ].map(c => ({ type: 1, contexts: [0], ...c }));
+  const reply = (i, type, data) => rest('POST', `/interactions/${i.id}/${i.token}/callback`, { type, data });
+  const say = (i, content) => reply(i, 4, { content, flags: 64, allowed_mentions: { parse: [] } });
+  function link(i, raw) {
+    const u = i.member.user;
+    if (!rate('dlink:' + u.id, 6, 60000)) return say(i, 'محاولات كثيرة، انتظر دقيقة');
+    const code = String(raw || '').trim().toUpperCase();
+    const c = codes.get(code);
+    if (!c || c.exp < Date.now()) return say(i, 'الكود غلط أو انتهى. ادخل الماب واضغط F1 ثم ديسكورد وخذ كود جديد.');
+    codes.delete(code);
+    linked.set(c.uid, { d: u.id, tag: u.global_name || u.username, exp: Date.now() + 15 * 60000 });
+    unlinked.delete(u.id);
+    members.delete(u.id);
+    return say(i, `الكود صحيح ✅ الحساب: **${c.name.replace(/[*_`~|<>@]/g, '')}**\nخلك داخل الماب، ويطلع لك تأكيد الربط خلال نص دقيقة.`);
+  }
+  async function onInteraction(i) {
+    if (i.guild_id !== D.guild || !i.member) return;
+    const manager = (BigInt(i.member.permissions) & ((1n << 28n) | (1n << 3n))) !== 0n;
+    if (i.type === 2) {
+      if (i.data.name === 'ربط') return link(i, i.data.options && i.data.options[0] && i.data.options[0].value);
+      if (i.data.name === 'فك-الربط') { unlinked.set(i.member.user.id, Date.now() + 24 * 3600000); return say(i, 'تم. الربط ينفك أول ما تكون داخل الماب، وتنشال رتب الوزارات من حسابك هنا.'); }
+      if (!manager) return say(i, 'هذا الأمر للإدارة فقط');
+      if (i.data.name === 'المربوطين') return showList(i, 5, 0, i.data.options && i.data.options[0] && i.data.options[0].value);
+      if (i.data.name === 'لوحة-الربط') {
+        await rest('POST', `/channels/${i.channel_id}/messages`, {
+          embeds: [{ title: '🔗 ربط حسابك بالماب', color: 0x793de6, description: '1. ادخل الماب واضغط **F1** ثم **ديسكورد**.\n2. انسخ الكود اللي يطلع لك.\n3. اضغط الزر تحت واكتب الكود.\n\nبعد الربط، أي رتبة تجيك هنا توصلك بالماب.' }],
+          components: [{ type: 1, components: [{ type: 2, style: 1, label: 'ربط الحساب', emoji: { name: '🔗' }, custom_id: 'gov_link' }] }],
+        });
+        return say(i, 'انرسلت اللوحة ✅');
+      }
+      if (i.data.name === 'انشاء-الرتب') {
+        await reply(i, 5, { flags: 64 });
+        let text;
+        try { text = await build(); } catch (e) {
+          log('discord: build', e.message);
+          text = e.status === 403 ? 'ما عندي صلاحية. عطني Manage Roles وارفع رتبتي فوق، وجرب مرة ثانية.' : 'صار خطأ، جرب مرة ثانية.';
+        }
+        return rest('PATCH', `/webhooks/${D.app}/${i.token}/messages/@original`, { content: text });
+      }
+    } else if (i.type === 3 && i.data.custom_id === 'gov_link') {
+      return reply(i, 9, { custom_id: 'gov_code', title: 'ربط الحساب', components: [{ type: 1, components: [{ type: 4, custom_id: 'code', label: 'الكود من داخل الماب', style: 1, min_length: 6, max_length: 10, required: true }] }] });
+    } else if (/^dl/.test(i.data.custom_id || '')) {
+      if (!manager) return say(i, 'هذا الأمر للإدارة فقط');
+      const c = i.data.custom_id;
+      if (i.type === 5) return showList(i, 6, 0, i.data.components[0].components[0].value);
+      if (c === 'dlfind') return reply(i, 9, { custom_id: 'dlq', title: 'بحث بالمربوطين', components: [{ type: 1, components: [{ type: 4, custom_id: 'q', label: 'اسم شخصية / يوزر روبلوكس / يوزر ديسكورد', style: 1, min_length: 1, max_length: 40, required: true }] }] });
+      const m = c.match(/^dl:(-?\d+):([^]*)$/);
+      return showList(i, 6, m ? Number(m[1]) : 0, m ? m[2] : '');
+    } else if (i.type === 5 && i.data.custom_id === 'gov_code') {
+      return link(i, i.data.components[0].components[0].value);
+    }
+  }
+
+  // ---------- gateway ----------
+  let backoff = 3000, stopped = false;
+  function pickGuild() {
+    const want = (process.env.DISCORD_GUILD || '').trim();
+    const g = want ? (D.guilds.has(want) ? want : null) : D.guilds.size === 1 ? [...D.guilds][0] : null;
+    if (!want && D.guilds.size > 1) log('discord: the bot is in more than one server, set DISCORD_GUILD');
+    if (g === D.guild) return;
+    D.guild = g; rolesP = null; members.clear();
+    if (g) rest('PUT', `/applications/${D.app}/guilds/${g}/commands`, COMMANDS).then(() => log('discord: commands ready')).catch(e => log('discord: commands', e.message));
+  }
+  async function connect() {
+    let ws, beat = null, seq = null, acked = true;
+    const again = () => { D.ready = false; if (stopped) return; setTimeout(connect, backoff + Math.random() * 1000); backoff = Math.min(backoff * 2, 60000); };
+    try {
+      const g = await rest('GET', '/gateway/bot');
+      ws = new WS(g.url + '?v=10&encoding=json');
+    } catch (e) {
+      if (e.status === 401) { stopped = true; log('discord: DISCORD_TOKEN is wrong'); return; }
+      log('discord: connect', e.message);
+      return again();
+    }
+    const send = (op, d) => { if (ws.readyState === 1) ws.send(JSON.stringify({ op, d })); };
+    ws.addEventListener('message', ev => {
+      let p; try { p = JSON.parse(ev.data); } catch (e) { return; }
+      if (p.s) seq = p.s;
+      if (p.op === 10) {
+        clearInterval(beat);
+        beat = setInterval(() => { if (!acked) { ws.close(4000); return; } acked = false; send(1, seq); }, p.d.heartbeat_interval);
+        send(2, { token: TOKEN, intents: 1, properties: { os: 'linux', browser: 'roblox-mic', device: 'roblox-mic' }, presence: { status: 'online', afk: false, since: null, activities: [{ name: 'ذا بروس', type: 0 }] } });
+      } else if (p.op === 11) acked = true;
+      else if (p.op === 1) send(1, seq);
+      else if (p.op === 7 || p.op === 9) ws.close(4000);
+      else if (p.op === 0) {
+        if (p.t === 'READY') {
+          backoff = 3000;
+          D.app = p.d.application.id; D.user = p.d.user.id; D.guilds = new Set(p.d.guilds.map(x => x.id)); D.guild = null; D.ready = true;
+          log('discord: online', p.d.user.username, 'servers', D.guilds.size);
+          pickGuild();
+        } else if (p.t === 'GUILD_CREATE') { D.guilds.add(p.d.id); pickGuild(); }
+        else if (p.t === 'GUILD_DELETE' && !p.d.unavailable) { D.guilds.delete(p.d.id); pickGuild(); }
+        else if (/^GUILD_ROLE_/.test(p.t)) rolesAt = 0;
+        else if (p.t === 'INTERACTION_CREATE') onInteraction(p.d).catch(e => log('discord: interaction', e.message));
+      }
+    });
+    ws.addEventListener('error', () => {});
+    ws.addEventListener('close', ev => {
+      clearInterval(beat);
+      if ([4004, 4010, 4011, 4012, 4013, 4014].includes(ev.code)) { stopped = true; D.ready = false; log('discord: closed', ev.code, 'check the bot settings'); return; }
+      log('discord: closed', ev.code, 'reconnecting');
+      again();
+    });
+  }
+
+  // ---------- map endpoint ----------
+  app.post('/gov', async (req, res) => {
+    if (!authed(req)) return res.status(401).json({ error: 'unauthorized' });
+    if (!rate('gov:' + (req.ip || 'x'), 60, 1000)) return res.status(429).json({ error: 'rate' });
+    const b = req.body || {};
+    const on = !!TOKEN && D.ready && !!D.guild;
+    try {
+      if (b.action === 'code') {
+        const uid = uidOf(b.uid), code = str(b.code, 10).toUpperCase();
+        if (!uid || !/^[A-Z0-9]{6,10}$/.test(code)) return res.status(400).json({ error: 'bad' });
+        for (const [c, x] of codes) if (x.uid === uid || x.exp < Date.now()) codes.delete(c);
+        codes.set(code, { uid, name: str(b.name, 60) || uid, exp: Date.now() + 10 * 60000 });
+        return res.json({ ok: true, on });
+      }
+      // list of linked players: { add: { uid: { d, n, u } }, remove: [uid], reset: first part, done: last part }
+      if (b.action === 'dir') {
+        if (b.reset === true) { dir.clear(); dirReady = false; }
+        for (const u of Array.isArray(b.remove) ? b.remove.slice(0, 500) : []) dir.delete(String(u));
+        for (const [u, x] of Object.entries(b.add && typeof b.add === 'object' ? b.add : {}).slice(0, 500)) {
+          const d = uidOf(x && x.d);
+          if (uidOf(u) && d) dir.set(u, { d, n: str(x.n, 60), u: str(x.u, 30) });
+        }
+        if (b.done === true) dirReady = true;
+        return res.json({ ok: true, on, dir: dirReady, count: dir.size });
+      }
+      if (!on) return res.json({ ok: true, on: false });
+      if (b.action === 'set') {
+        const d = uidOf(b.d), s = ORDER.includes(b.s) ? b.s : null, g = Number(b.g) || 0;
+        if (!d || (s && !GRADES[s][g - 1])) return res.status(400).json({ error: 'bad' });
+        const t = await roles(), m = await member(d, true);
+        if (!m) return res.json({ ok: true, on: true, done: false });
+        const done = await setRank(d, s ? { s, g } : null, m, t);
+        return res.json({ ok: true, on: true, done });
+      }
+      if (b.action === 'sync') {
+        const out = { ok: true, on: true, dir: dirReady, linked: {}, unlinked: [], ranks: {} };
+        const now = Date.now();
+        for (const u of Array.isArray(b.drop) ? b.drop.slice(0, 120) : []) linked.delete(String(u)); // the map refused this link
+        const links = b.links && typeof b.links === 'object' ? Object.entries(b.links).slice(0, 120) : [];
+        for (const [uid, x] of links) { const l = linked.get(uid); if (l && x && x.d === l.d) linked.delete(uid); }
+        for (const u of Array.isArray(b.uids) ? b.uids.slice(0, 120) : []) { const l = linked.get(String(u)); if (l) { if (l.exp < now) linked.delete(String(u)); else out.linked[u] = { d: l.d, tag: l.tag }; } }
+        const t = await roles();
+        const q = links.slice();
+        const work = async () => {
+          for (let x; (x = q.shift());) {
+            const [uid, l] = x;
+            const d = uidOf(l && l.d);
+            if (!uidOf(uid) || !d) continue;
+            if (unlinked.has(d)) { out.unlinked.push(uid); unlinked.delete(d); continue; }
+            try {
+              const m = await member(d);
+              const r = best(m, t, l.s);
+              // the role of his rank does not exist in Discord (deleted / not created yet): do not take the rank away
+              if (!r && l.s && !(t.rank[l.s] && t.rank[l.s][Number(l.g)])) continue;
+              out.ranks[uid] = r || false;
+              if (r && m) setRank(d, r, m, t).catch(e => log('discord: tidy', e.message));
+            } catch (e) { log('discord: member', e.message); } // no answer = the map keeps the rank
+          }
+        };
+        await Promise.all([work(), work(), work(), work(), work()]);
+        return res.json(out);
+      }
+      return res.status(400).json({ error: 'unknown-action' });
+    } catch (e) {
+      log('gov error', b.action, e && e.message);
+      return res.status(502).json({ error: 'discord' });
+    }
+  });
+  // invite link: only while the bot is not in a server yet
+  app.get('/bot', (req, res) => {
+    const page = t => res.type('html').send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><body dir="rtl" style="font:18px system-ui;background:#101215;color:#fff;display:grid;place-items:center;height:100vh;margin:0;text-align:center"><p>${t}</p>`);
+    if (!TOKEN) return page('البوت مو مفعّل: ما فيه DISCORD_TOKEN بإعدادات Render');
+    if (stopped) return page('التوكن غلط، انسخه من جديد من صفحة البوت');
+    if (!D.ready) return page('البوت يشتغل الحين، حدّث الصفحة بعد ثواني');
+    if (D.guilds.size) return page('البوت شغال وداخل السيرفر ✅');
+    res.redirect(`https://discord.com/oauth2/authorize?client_id=${D.app}&scope=bot+applications.commands&permissions=${PERMS}`);
+  });
+
+  if (TOKEN) connect(); else log('discord: DISCORD_TOKEN is not set, ranks bot is off');
+  return D;
+};
+module.exports.norm = norm;
