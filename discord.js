@@ -65,24 +65,28 @@ module.exports = function attach(app, h) {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   // ---------- REST ----------
-  async function rest(method, path, body, reason) {
-    for (let i = 0; i < 6; i++) {
+  async function rest(method, path, body, reason, tries = 6) {
+    let last = 0, info = '';
+    for (let i = 0; i < tries; i++) {
       const headers = { Authorization: 'Bot ' + TOKEN, 'User-Agent': 'DiscordBot (roblox-mic, 1.0)' };
       if (body !== undefined) headers['Content-Type'] = 'application/json';
       if (reason) headers['X-Audit-Log-Reason'] = encodeURIComponent(reason);
       const r = await fetch(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) });
       if (r.status === 429) {
         const j = await r.json().catch(() => ({}));
+        last = 429; info = 'wait ' + j.retry_after;
         await sleep(Math.min(30, Number(j.retry_after) || 1) * 1000 + 100);
         continue;
       }
-      if (r.status >= 500) { await sleep(700 * (i + 1)); continue; }
+      if (r.status >= 500) { last = r.status; info = (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 120); await sleep(700 * (i + 1)); continue; }
       const text = await r.text();
       const j = text ? JSON.parse(text) : null;
       if (!r.ok) { const e = new Error('discord ' + r.status + ' ' + (j && j.message)); e.status = r.status; e.code = j && j.code; throw e; }
       return j;
     }
-    throw new Error('discord: too many retries');
+    const e = new Error(`too many retries, last answer ${last} ${info}`);
+    e.status = last;
+    throw e;
   }
 
   // ---------- roles ----------
@@ -234,7 +238,18 @@ module.exports = function attach(app, h) {
     await reply(i, type, type === 5 ? { flags: 64 } : undefined);
     let data;
     try { data = await listPage(page, String(query || '').replace(/\s+/g, ' ').trim().slice(0, 40)); } catch (e) { log('discord: list', e.message); data = { content: 'صار خطأ، جرب مرة ثانية.' }; }
-    return rest('PATCH', `/webhooks/${D.app}/${i.token}/messages/@original`, data);
+    return finish(i, data);
+  }
+  // the answer must always arrive: full message, then the same as plain text, then as a new message
+  async function finish(i, data) {
+    const hook = `/webhooks/${D.app}/${i.token}`;
+    try { return await rest('PATCH', hook + '/messages/@original', data, undefined, 3); } catch (e) { log('discord: answer', e.message); }
+    const x = (data.embeds && data.embeds[0]) || {};
+    let text = data.content || [x.title && `**${x.title}**`, x.description, x.footer && x.footer.text].filter(Boolean).join('\n\n');
+    if (text.length > 1900) text = text.slice(0, text.lastIndexOf('\n', 1900)) + '\n...';
+    const plainMsg = { content: text, allowed_mentions: { parse: [] } };
+    try { return await rest('PATCH', hook + '/messages/@original', { ...plainMsg, embeds: [], components: [] }, undefined, 3); } catch (e) { log('discord: plain answer', e.message); }
+    return rest('POST', hook, { ...plainMsg, flags: 64 }, undefined, 3);
   }
 
   // ---------- commands ----------
@@ -245,7 +260,8 @@ module.exports = function attach(app, h) {
     { name: 'لوحة-الربط', description: 'يرسل لوحة ربط الحساب بهالروم (للإدارة)', default_member_permissions: String(1n << 28n) },
     { name: 'المربوطين', description: 'لائحة كل اللي رابطين حساباتهم بالماب مع بحث (للإدارة)', default_member_permissions: String(1n << 28n), options: [{ type: 3, name: 'بحث', description: 'اسم شخصية أو يوزر روبلوكس أو يوزر ديسكورد', required: false, max_length: 40 }] },
   ].map(c => ({ type: 1, contexts: [0], ...c }));
-  const reply = (i, type, data) => rest('POST', `/interactions/${i.id}/${i.token}/callback`, { type, data });
+  // 40060 = Discord already took the first try, so it is fine
+  const reply = (i, type, data) => rest('POST', `/interactions/${i.id}/${i.token}/callback`, { type, data }).catch(e => { if (e.code !== 40060) throw e; });
   const say = (i, content) => reply(i, 4, { content, flags: 64, allowed_mentions: { parse: [] } });
   function link(i, raw) {
     const u = i.member.user;
@@ -281,7 +297,7 @@ module.exports = function attach(app, h) {
           log('discord: build', e.message);
           text = e.status === 403 ? 'ما عندي صلاحية. عطني Manage Roles وارفع رتبتي فوق، وجرب مرة ثانية.' : 'صار خطأ، جرب مرة ثانية.';
         }
-        return rest('PATCH', `/webhooks/${D.app}/${i.token}/messages/@original`, { content: text });
+        return finish(i, { content: text });
       }
     } else if (i.type === 3 && i.data.custom_id === 'gov_link') {
       return reply(i, 9, { custom_id: 'gov_code', title: 'ربط الحساب', components: [{ type: 1, components: [{ type: 4, custom_id: 'code', label: 'الكود من داخل الماب', style: 1, min_length: 6, max_length: 10, required: true }] }] });
