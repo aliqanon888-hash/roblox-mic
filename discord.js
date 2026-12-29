@@ -76,7 +76,7 @@ module.exports = function attach(app, h) {
     const answer = path.startsWith('/interactions/'); // must be tried anyway, the user is waiting
     if (!answer && Date.now() < blockedUntil) throw blockedError();
     for (let i = 0; i < tries; i++) {
-      const headers = { Authorization: 'Bot ' + TOKEN, 'User-Agent': 'DiscordBot (roblox-mic, 1.0)' };
+      const headers = { Authorization: 'Bot ' + TOKEN, 'User-Agent': `DiscordBot (${process.env.RENDER_EXTERNAL_URL || 'https://discord.com'}, 1.0)` };
       if (body !== undefined) headers['Content-Type'] = 'application/json';
       if (reason) headers['X-Audit-Log-Reason'] = encodeURIComponent(reason);
       const r = await fetch(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) });
@@ -84,7 +84,7 @@ module.exports = function attach(app, h) {
         const j = await r.json().catch(() => ({}));
         if (!Number(j.retry_after)) {
           const s = Math.min(300, Math.max(30, Number(r.headers.get('retry-after')) || 60));
-          if (Date.now() >= blockedUntil) log('discord: address blocked, waiting', s, 's');
+          if (Date.now() >= blockedUntil) log('discord: address blocked, waiting', s, 's, asked for', r.headers.get('retry-after'));
           blockedUntil = Date.now() + s * 1000;
           if (!answer || i >= 2) throw blockedError();
           await sleep(500);
@@ -105,12 +105,45 @@ module.exports = function attach(app, h) {
     throw e;
   }
 
+  // ---------- reading over the gateway ----------
+  // the gateway connection is not affected by the block above, so roles and members are read from it; REST is only the backup
+  const gRoles = new Map(); // guild id -> Map(role id -> role), kept up to date by events
+  let gw = null, nonce = 0, askTimer = null, askedAt = 0, queue = new Map(); // queue: member id -> [resolve, reject]
+  const waiting = new Map(); // nonce -> { got, left }
+  function flush() {
+    askTimer = null; askedAt = Date.now();
+    const part = [...queue].slice(0, 100);
+    for (const [id] of part) queue.delete(id);
+    if (queue.size) askTimer = setTimeout(flush, 600);
+    const n = 'm' + (++nonce), all = new Map(part);
+    const fail = () => { waiting.delete(n); for (const w of all.values()) w.no(new Error('no answer from the gateway')); };
+    if (!gw || !part.length) return fail();
+    waiting.set(n, { all, timer: setTimeout(fail, 4000) });
+    gw(8, { guild_id: D.guild, user_ids: [...all.keys()], limit: 0, nonce: n });
+  }
+  function ask(id) { // -> member, or null when Discord does not know him
+    if (!gw) return Promise.reject(new Error('gateway is off'));
+    let w = queue.get(id);
+    if (!w) { w = {}; w.p = new Promise((yes, no) => { w.yes = yes; w.no = no; }); queue.set(id, w); }
+    if (!askTimer) askTimer = setTimeout(flush, Math.max(40, askedAt + 600 - Date.now()));
+    return w.p;
+  }
+  function onChunk(d) {
+    const w = waiting.get(d.nonce);
+    if (!w) return;
+    for (const m of d.members || []) { const x = w.all.get(m.user.id); if (x) { x.yes(m); w.all.delete(m.user.id); } }
+    if ((d.chunk_index || 0) + 1 < (d.chunk_count || 1)) return;
+    clearTimeout(w.timer); waiting.delete(d.nonce);
+    for (const x of w.all.values()) x.yes(null);
+  }
+
   // ---------- roles ----------
   let rolesAt = 0, rolesP = null, table = null;
   function roles(force) {
     if (!force && rolesP && Date.now() - rolesAt < 30000) return rolesP;
     rolesAt = Date.now();
-    rolesP = rest('GET', `/guilds/${D.guild}/roles`).then(list => {
+    const known = !force && gRoles.get(D.guild);
+    rolesP = (known ? Promise.resolve([...known.values()]) : rest('GET', `/guilds/${D.guild}/roles`)).then(list => {
       list.sort((a, b) => b.position - a.position);
       table = { list, info: new Map(), rank: {}, sector: {} }; // info: role id -> { s, g }
       for (const s of ORDER) table.rank[s] = {};
@@ -129,7 +162,9 @@ module.exports = function attach(app, h) {
   async function member(id, force) {
     const c = members.get(id);
     if (!force && c && Date.now() - c.at < 12000) return c.m;
-    let m;
+    let m = await ask(id).catch(() => null);
+    if (m) { members.set(id, { at: Date.now(), m }); return m; }
+    // "not found" takes a rank away, so it is only believed from REST
     try { m = await rest('GET', `/guilds/${D.guild}/members/${id}`); } catch (e) {
       if (e.status === 404 && (e.code === 10007 || e.code === 10013)) m = null; else throw e;
     }
@@ -214,12 +249,12 @@ module.exports = function attach(app, h) {
     const one = async d => {
       try {
         let u;
-        try { u = (await rest('GET', `/guilds/${D.guild}/members/${d}`)).user; } catch (e) { if (e.status !== 404) throw e; u = await rest('GET', `/users/${d}`); }
+        const m = await member(d);
+        u = m ? m.user : await rest('GET', `/users/${d}`);
         users.set(d, { at: Date.now(), u: u.username, g: u.global_name || '' });
       } catch (e) { if (e.status === 404) users.set(d, { at: Date.now(), u: '', g: '' }); else if (!e.blocked) log('discord: user', e.message); }
     };
-    const work = async () => { for (let d; (d = q.shift());) { await one(d); asking.delete(d); } };
-    if (q.length) { const all = Promise.all([work(), work(), work(), work()]); for (const d of q) asking.set(d, all); for (const d of ids) if (!users.has(d) && !asking.has(d)) asking.set(d, all); }
+    if (q.length) { const all = Promise.all(q.map(d => one(d).then(() => asking.delete(d)))); for (const d of q) asking.set(d, all); for (const d of ids) if (!users.has(d) && !asking.has(d)) asking.set(d, all); }
     return Promise.all(ids.map(d => asking.get(d)));
   }
   // names are asked for ahead of time, so the list can answer at once
@@ -395,19 +430,26 @@ module.exports = function attach(app, h) {
       else if (p.op === 0) {
         if (p.t === 'READY') {
           backoff = 3000;
+          gw = send;
           D.app = p.d.application.id; D.user = p.d.user.id; D.guilds = new Set(p.d.guilds.map(x => x.id)); D.guild = null; D.ready = true;
           log('discord: online', p.d.user.username, 'servers', D.guilds.size);
           pickGuild();
           hook();
-        } else if (p.t === 'GUILD_CREATE') { D.guilds.add(p.d.id); pickGuild(); }
+        } else if (p.t === 'GUILD_CREATE') { D.guilds.add(p.d.id); if (Array.isArray(p.d.roles)) { gRoles.set(p.d.id, new Map(p.d.roles.map(r => [r.id, r]))); rolesAt = 0; } pickGuild(); }
+        else if (p.t === 'GUILD_MEMBERS_CHUNK') onChunk(p.d);
         else if (p.t === 'GUILD_DELETE' && !p.d.unavailable) { D.guilds.delete(p.d.id); pickGuild(); }
-        else if (/^GUILD_ROLE_/.test(p.t)) rolesAt = 0;
+        else if (/^GUILD_ROLE_/.test(p.t)) {
+          rolesAt = 0;
+          const g = gRoles.get(p.d.guild_id);
+          if (g) { if (p.t === 'GUILD_ROLE_DELETE') g.delete(p.d.role_id); else if (p.d.role) g.set(p.d.role.id, p.d.role); }
+        }
         else if (p.t === 'INTERACTION_CREATE') onInteraction(p.d).catch(e => log('discord: interaction', e.message));
       }
     });
     ws.addEventListener('error', () => {});
     ws.addEventListener('close', ev => {
       clearInterval(beat);
+      if (gw === send) gw = null;
       if ([4004, 4010, 4011, 4012, 4013, 4014].includes(ev.code)) { stopped = true; D.ready = false; log('discord: closed', ev.code, 'check the bot settings'); return; }
       log('discord: closed', ev.code, 'reconnecting');
       again();
@@ -459,6 +501,8 @@ module.exports = function attach(app, h) {
         // no answer from Discord: linking still works, and the map keeps the ranks it has
         const t = await roles().catch(e => { if (!e.blocked) log('discord: roles', e.message); return null; });
         const q = links.slice();
+        // all at once, so many players still need only one question
+        if (t) await Promise.all(links.map(([, l]) => { const d = uidOf(l && l.d); return d && !unlinked.has(d) ? member(d).catch(() => {}) : null; }));
         const work = async () => {
           for (let x; (x = q.shift());) {
             const [uid, l] = x;
@@ -472,7 +516,7 @@ module.exports = function attach(app, h) {
               // the role of his rank does not exist in Discord (deleted / not created yet): do not take the rank away
               if (!r && l.s && !(t.rank[l.s] && t.rank[l.s][Number(l.g)])) continue;
               out.ranks[uid] = r || false;
-              if (r && m) setRank(d, r, m, t).catch(e => log('discord: tidy', e.message));
+              if (r && m) setRank(d, r, m, t).catch(e => { if (!e.blocked) log('discord: tidy', e.message); });
             } catch (e) { if (!e.blocked) log('discord: member', e.message); } // no answer = the map keeps the rank
           }
         };
