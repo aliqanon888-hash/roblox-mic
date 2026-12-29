@@ -192,25 +192,31 @@ module.exports = function attach(app, h) {
   const plain = v => String(v || '').normalize('NFKC').toLowerCase().replace(/[\u064B-\u0652\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/\s+/g, ' ').trim();
   const safe = v => String(v || '؟').replace(/([\\*_`~|<>@#\[\]()])/g, '\\$1');
   const code_ = v => '`' + String(v || '؟').replace(/`/g, '') + '`';
-  async function lookup(ids) { // fills in the Discord usernames
-    const q = ids.filter(d => !users.has(d) || Date.now() - users.get(d).at > 6 * 3600000);
-    const work = async () => {
-      for (let d; (d = q.shift());) {
-        try {
-          let u;
-          try { u = (await rest('GET', `/guilds/${D.guild}/members/${d}`)).user; } catch (e) { if (e.status !== 404) throw e; u = await rest('GET', `/users/${d}`); }
-          users.set(d, { at: Date.now(), u: u.username, g: u.global_name || '' });
-        } catch (e) { if (e.status === 404) users.set(d, { at: Date.now(), u: '', g: '' }); else log('discord: user', e.message); }
-      }
+  const asking = new Map(); // discord id -> request on its way
+  function lookup(ids) { // fills in the Discord usernames
+    const q = ids.filter(d => !asking.has(d) && (!users.has(d) || Date.now() - users.get(d).at > 6 * 3600000));
+    const one = async d => {
+      try {
+        let u;
+        try { u = (await rest('GET', `/guilds/${D.guild}/members/${d}`)).user; } catch (e) { if (e.status !== 404) throw e; u = await rest('GET', `/users/${d}`); }
+        users.set(d, { at: Date.now(), u: u.username, g: u.global_name || '' });
+      } catch (e) { if (e.status === 404) users.set(d, { at: Date.now(), u: '', g: '' }); else log('discord: user', e.message); }
     };
-    await Promise.all([work(), work(), work(), work()]);
+    const work = async () => { for (let d; (d = q.shift());) { await one(d); asking.delete(d); } };
+    if (q.length) { const all = Promise.all([work(), work(), work(), work()]); for (const d of q) asking.set(d, all); for (const d of ids) if (!users.has(d) && !asking.has(d)) asking.set(d, all); }
+    return Promise.all(ids.map(d => asking.get(d)));
   }
+  // names are asked for ahead of time, so the list can answer at once
+  const warm = () => { if (D.ready && D.guild) lookup([...new Set([...dir.values()].map(x => x.d))]).catch(() => {}); };
+  setInterval(warm, 60000).unref();
   async function listPage(page, query) {
     const q = plain(query).replace(/^@/, ''), id = (String(query).match(/^<@!?(\d+)>$/) || [])[1];
+    let late = false;
     let all = [...dir].map(([uid, x]) => ({ uid, ...x }));
     if (q) {
-      // up to 10 minutes of answers are allowed after a deferred reply; 20 seconds is enough for the names
-      await Promise.race([lookup([...new Set(all.map(x => x.d))]), sleep(20000)]);
+      const ids = [...new Set(all.map(x => x.d))];
+      await Promise.race([lookup(ids), sleep(1200)]); // Discord waits 3 seconds for the answer
+      late = ids.some(d => !users.has(d));
       all = all.filter(x => {
         const u = users.get(x.d) || {};
         return id ? x.d === id : x.d === q || x.uid === q || [x.n, x.u, u.u, u.g].some(v => plain(v).includes(q));
@@ -220,7 +226,7 @@ module.exports = function attach(app, h) {
     const pages = Math.max(1, Math.ceil(all.length / PAGE));
     page = Math.min(Math.max(0, page | 0), pages - 1);
     const show = all.slice(page * PAGE, page * PAGE + PAGE);
-    await Promise.race([lookup(show.map(x => x.d)), sleep(20000)]);
+    await Promise.race([lookup(show.map(x => x.d)), sleep(600)]);
     const lines = show.map((x, k) => {
       const u = users.get(x.d);
       return `**${page * PAGE + k + 1}. ${safe(x.n || 'بدون شخصية')}**\n🎮 روبلوكس: ${code_(x.u)}\n💬 ديسكورد: ${u && u.u ? code_(u.u) + ' · ' : ''}<@${x.d}>`;
@@ -230,26 +236,16 @@ module.exports = function attach(app, h) {
     const row = [b('السابق', page - 1, page <= 0), b('التالي', page + 1, page >= pages - 1), { type: 2, style: 1, label: 'بحث', emoji: { name: '🔎' }, custom_id: 'dlfind' }];
     if (q) row.push({ type: 2, style: 2, label: 'عرض الكل', custom_id: 'dlall' });
     return {
-      embeds: [{ title: q ? `🔎 نتائج البحث: ${safe(query)}` : '🔗 المربوطين بالماب', color: 0x793de6, description: lines.join('\n\n') || none, footer: { text: `العدد: ${all.length} · صفحة ${page + 1} من ${pages}` } }],
+      embeds: [{ title: q ? `🔎 نتائج البحث: ${safe(query)}` : '🔗 المربوطين بالماب', color: 0x793de6, description: lines.join('\n\n') || none, footer: { text: `العدد: ${all.length} · صفحة ${page + 1} من ${pages}` + (late ? ' · يوزرات ديسكورد تتحمل، أعد البحث بعد شوي' : '') } }],
       components: [{ type: 1, components: row }], allowed_mentions: { parse: [] },
     };
   }
+  // Answers directly (4 = new message, 7 = change this one). The "thinking" answers go through /webhooks,
+  // and Discord blocks that address for the shared Render IP (429 without retry_after).
   async function showList(i, type, page, query) {
-    await reply(i, type, type === 5 ? { flags: 64 } : undefined);
     let data;
     try { data = await listPage(page, String(query || '').replace(/\s+/g, ' ').trim().slice(0, 40)); } catch (e) { log('discord: list', e.message); data = { content: 'صار خطأ، جرب مرة ثانية.' }; }
-    return finish(i, data);
-  }
-  // the answer must always arrive: full message, then the same as plain text, then as a new message
-  async function finish(i, data) {
-    const hook = `/webhooks/${D.app}/${i.token}`;
-    try { return await rest('PATCH', hook + '/messages/@original', data, undefined, 3); } catch (e) { log('discord: answer', e.message); }
-    const x = (data.embeds && data.embeds[0]) || {};
-    let text = data.content || [x.title && `**${x.title}**`, x.description, x.footer && x.footer.text].filter(Boolean).join('\n\n');
-    if (text.length > 1900) text = text.slice(0, text.lastIndexOf('\n', 1900)) + '\n...';
-    const plainMsg = { content: text, allowed_mentions: { parse: [] } };
-    try { return await rest('PATCH', hook + '/messages/@original', { ...plainMsg, embeds: [], components: [] }, undefined, 3); } catch (e) { log('discord: plain answer', e.message); }
-    return rest('POST', hook, { ...plainMsg, flags: 64 }, undefined, 3);
+    return reply(i, type, type === 4 ? { ...data, flags: 64 } : data);
   }
 
   // ---------- commands ----------
@@ -282,7 +278,7 @@ module.exports = function attach(app, h) {
       if (i.data.name === 'ربط') return link(i, i.data.options && i.data.options[0] && i.data.options[0].value);
       if (i.data.name === 'فك-الربط') { unlinked.set(i.member.user.id, Date.now() + 24 * 3600000); return say(i, 'تم. الربط ينفك أول ما تكون داخل الماب، وتنشال رتب الوزارات من حسابك هنا.'); }
       if (!manager) return say(i, 'هذا الأمر للإدارة فقط');
-      if (i.data.name === 'المربوطين') return showList(i, 5, 0, i.data.options && i.data.options[0] && i.data.options[0].value);
+      if (i.data.name === 'المربوطين') return showList(i, 4, 0, i.data.options && i.data.options[0] && i.data.options[0].value);
       if (i.data.name === 'لوحة-الربط') {
         await rest('POST', `/channels/${i.channel_id}/messages`, {
           embeds: [{ title: '🔗 ربط حسابك بالماب', color: 0x793de6, description: '1. ادخل الماب واضغط **F1** ثم **ديسكورد**.\n2. انسخ الكود اللي يطلع لك.\n3. اضغط الزر تحت واكتب الكود.\n\nبعد الربط، أي رتبة تجيك هنا توصلك بالماب.' }],
@@ -291,23 +287,21 @@ module.exports = function attach(app, h) {
         return say(i, 'انرسلت اللوحة ✅');
       }
       if (i.data.name === 'انشاء-الرتب') {
-        await reply(i, 5, { flags: 64 });
-        let text;
-        try { text = await build(); } catch (e) {
+        const job = build().catch(e => {
           log('discord: build', e.message);
-          text = e.status === 403 ? 'ما عندي صلاحية. عطني Manage Roles وارفع رتبتي فوق، وجرب مرة ثانية.' : 'صار خطأ، جرب مرة ثانية.';
-        }
-        return finish(i, { content: text });
+          return e.status === 403 ? 'ما عندي صلاحية. عطني Manage Roles وارفع رتبتي فوق، وجرب مرة ثانية.' : 'صار خطأ، جرب مرة ثانية.';
+        });
+        return say(i, await Promise.race([job, sleep(1800).then(() => 'الرتب تنشئ الحين ⏳ اكتب الأمر مرة ثانية بعد دقيقة عشان تشوف النتيجة.')]));
       }
     } else if (i.type === 3 && i.data.custom_id === 'gov_link') {
       return reply(i, 9, { custom_id: 'gov_code', title: 'ربط الحساب', components: [{ type: 1, components: [{ type: 4, custom_id: 'code', label: 'الكود من داخل الماب', style: 1, min_length: 6, max_length: 10, required: true }] }] });
     } else if (/^dl/.test(i.data.custom_id || '')) {
       if (!manager) return say(i, 'هذا الأمر للإدارة فقط');
       const c = i.data.custom_id;
-      if (i.type === 5) return showList(i, 6, 0, i.data.components[0].components[0].value);
+      if (i.type === 5) return showList(i, 7, 0, i.data.components[0].components[0].value);
       if (c === 'dlfind') return reply(i, 9, { custom_id: 'dlq', title: 'بحث بالمربوطين', components: [{ type: 1, components: [{ type: 4, custom_id: 'q', label: 'اسم شخصية / يوزر روبلوكس / يوزر ديسكورد', style: 1, min_length: 1, max_length: 40, required: true }] }] });
       const m = c.match(/^dl:(-?\d+):([^]*)$/);
-      return showList(i, 6, m ? Number(m[1]) : 0, m ? m[2] : '');
+      return showList(i, 7, m ? Number(m[1]) : 0, m ? m[2] : '');
     } else if (i.type === 5 && i.data.custom_id === 'gov_code') {
       return link(i, i.data.components[0].components[0].value);
     }
@@ -389,6 +383,7 @@ module.exports = function attach(app, h) {
           if (uidOf(u) && d) dir.set(u, { d, n: str(x.n, 60), u: str(x.u, 30) });
         }
         if (b.done === true) dirReady = true;
+        warm();
         return res.json({ ok: true, on, dir: dirReady, count: dir.size });
       }
       if (!on) return res.json({ ok: true, on: false });
