@@ -139,6 +139,8 @@ async function start() {
   if (!/^[A-Z0-9]{6}$/.test(code)) { setMsg('اكتب الكود المكوّن من 6 خانات', 'err'); return; }
   myCode = code;
   try { sessionStorage.setItem('micCode', code); } catch (e) {}
+  // iPhone: tell Safari this is a voice call, so its sound and mic are treated like one
+  try { if (isMobile && navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) {}
   // everything audio-related is created synchronously inside the tap (required on iOS/Android)
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
@@ -169,26 +171,37 @@ async function start() {
   connectSocket();
 }
 
+// "muted" = the phone itself took the mic (another app, a call): the track still says "live" but sends silence
+function micOk() { const t = localStream && localStream.getAudioTracks()[0]; return !!t && t.readyState === 'live' && !t.muted; }
+function wakeCtx() { if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => {}); }
 function watchTracks() {
   localStream.getAudioTracks().forEach(t => {
-    t.onended = () => { setStatus('انقطع المايك، جاري إعادة تشغيله…', 'err'); ensureMic(); };
+    const mine = () => localStream && localStream.getAudioTracks()[0] === t;
+    t.onended = () => { if (!mine()) return; setStatus('انقطع المايك، جاري إعادة تشغيله…', 'err'); ensureMic(); };
+    t.onmute = () => { if (!mine()) return; setStatus('الجهاز أوقف المايك. ارجع لهذي الصفحة ثواني ويرجع يشتغل.', 'err'); setTimeout(ensureMic, 1500); };
+    t.onunmute = () => { if (!mine()) return; wakeCtx(); setStatus('رجع المايك يشتغل ✅', 'ok'); };
   });
 }
 
+let fixing = false;
 async function ensureMic() {
-  if (!localStream) return;
-  const t = localStream.getAudioTracks()[0];
-  if (t && t.readyState === 'live') return;
+  // Safari only opens the mic for a page that is on screen
+  if (!localStream || fixing || micOk() || document.visibilityState !== 'visible') return;
+  fixing = true;
   try {
+    localStream.getAudioTracks().forEach(t => t.stop());
     const ns = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }, video: false });
+    if (!localStream) { ns.getTracks().forEach(t => t.stop()); return; }
     const nt = ns.getAudioTracks()[0];
     nt.enabled = !(muted || serverMuted);
     peers.forEach(p => { const s = p.pc.getSenders().find(x => x.track === null || (x.track && x.track.kind === 'audio')); if (s) s.replaceTrack(nt).catch(() => {}); });
     localStream = ns;
-    watchTracks(); setupMeter();
+    wakeCtx(); watchTracks(); setupMeter();
     setStatus('رجع المايك يشتغل ✅', 'ok');
   } catch (e) { setStatus('اضغط على الصفحة لإعادة تشغيل المايك: ' + micErr(e), 'err'); }
+  finally { fixing = false; }
 }
+try { if (navigator.audioSession) navigator.audioSession.addEventListener('statechange', () => { if (navigator.audioSession.state === 'active') { wakeCtx(); resumeAudios(); } }); } catch (e) {}
 
 function setupMeter() {
   try {
@@ -231,6 +244,8 @@ function startKeepAlive() {
     }
   } catch (e) {}
 }
+// the phone often gives the mic back by itself, so wait a moment first
+function ensureMicSoon() { setTimeout(ensureMic, 700); }
 async function requestWakeLock() {
   try { if ('wakeLock' in navigator) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch (e) {}
 }
@@ -238,12 +253,12 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => {});
     if (!wakeLock && localStream) requestWakeLock();
-    ensureMic();
+    ensureMicSoon();
     resumeAudios();
     if (socket && !socket.connected) socket.connect();
   }
 });
-['touchstart', 'click'].forEach(ev => document.addEventListener(ev, () => { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {}); }, { passive: true }));
+['touchstart', 'click'].forEach(ev => document.addEventListener(ev, () => { wakeCtx(); if (localStream && !micOk()) ensureMic(); }, { passive: true }));
 
 // ---------- socket ----------
 function connectSocket() {
