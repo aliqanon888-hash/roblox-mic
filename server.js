@@ -159,15 +159,19 @@ function computeNearby(group) {
       const dist = Math.hypot(pa.x - pb.x, pa.y - pb.y, pa.z - pb.z);
       const call = activeCalls[A] === B || activeCalls[B] === A;
       const sameRadio = !!radioChannels[A] && radioChannels[A] === radioChannels[B];
+      // courtroom microphone: whoever is on it is heard at full volume by everyone in the same hall
+      const sameHall = !!state[A].hall && state[A].hall === state[B].hall && state[A].jobId === state[B].jobId;
+      const hall = sameHall && (state[A].pa || state[B].pa);
       const key = linkKey(live[A].id, live[B].id);
       const thr = links.has(key) ? LINK_OFF : LINK_ON;
-      if (!(dist < thr || call || sameRadio)) continue;
+      if (!(dist < thr || call || sameRadio || hall)) continue;
       want.set(key, { a: live[A].id, b: live[B].id });
       const mk = (me, other) => {
         const radioTalk = sameRadio && !!radioTalking[other];
         const near = dist < MAX_DIST ? Math.pow(1 - dist / MAX_DIST, 1.3) : 0;
         let g = near, m = 'near';
         if (call) { g = 1; m = 'call'; }
+        else if (hall && state[other].pa) { g = 1; m = 'hall'; }
         else if (radioTalk) {
           // the slider only changes the radio: someone standing next to you is still heard normally
           const v = radioVolume[me];
@@ -327,6 +331,7 @@ app.post('/roblox', (req, res) => {
           if (!id || x === null || y === null || z === null) continue;
           const st = state[id] || (state[id] = {});
           st.pos = { x, y, z }; st.jobId = jobId; st.ts = now;
+          st.hall = Math.floor(Number(p.hall) || 0); st.pa = !!p.pa && Math.floor(Number(p.pa) || 0) === st.hall;
           ids.push(id);
           if (users[id]) group.push(id); else unregistered.push(id);
         }
