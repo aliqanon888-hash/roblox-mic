@@ -21,10 +21,14 @@ function rate(key, limit, ms) {
 setInterval(() => { const now = Date.now(); for (const [k, h] of hits) if (now > h.reset) hits.delete(k); }, 60000).unref();
 
 const create = http.createServer;
-let app = null;
+let app = null, bot = null;
 http.createServer = function (...a) {
-  if (!app && typeof a[0] === 'function') { app = a[0]; http.createServer = create; }
+  if (!app && typeof a[0] === 'function') {
+    app = a[0]; http.createServer = create;
+    // Discord sends button presses and commands here. It needs the untouched body, so it goes before express
+    a[0] = (req, res) => (bot && bot.onHttp && req.method === 'POST' && req.url === '/discord' ? bot.onHttp(req, res) : app(req, res));
+  }
   return create.apply(http, a);
 };
 require('./server.js');
-try { require('./discord.js')(app, { authed, rate, log, str, uidOf }); } catch (e) { log('discord module error', e && e.stack || e); }
+try { bot = require('./discord.js')(app, { authed, rate, log, str, uidOf }); } catch (e) { log('discord module error', e && e.stack || e); }

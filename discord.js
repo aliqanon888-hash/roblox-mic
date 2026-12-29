@@ -5,6 +5,9 @@
 // - the bot creates the ministry roles, links accounts with a code and keeps the ranks in sync
 const API = process.env.DISCORD_API_BASE || 'https://discord.com/api/v10';
 const TOKEN = (process.env.DISCORD_TOKEN || '').trim().replace(/^Bot\s+/i, '');
+const crypto = require('crypto');
+// public key of the Discord application (not a secret): proves that a request to /discord really is from Discord
+const PUBLIC_KEY = process.env.DISCORD_PUBLIC_KEY || '59164ce7d44e42a1d51563c65532e2d52d57f5a4944248cfd0f764719513c7c9';
 const WS = globalThis.WebSocket || require('ws');
 const PERMS = String((1n << 28n) | (1n << 10n) | (1n << 11n)); // manage roles, view, send
 
@@ -65,8 +68,13 @@ module.exports = function attach(app, h) {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   // ---------- REST ----------
+  // Discord sometimes blocks the shared Render address for a while (429 without retry_after): wait instead of asking again and again
+  let blockedUntil = 0;
+  const blockedError = () => { const e = new Error('Discord blocks this server address for now'); e.status = 429; e.blocked = true; return e; };
   async function rest(method, path, body, reason, tries = 6) {
     let last = 0, info = '';
+    const answer = path.startsWith('/interactions/'); // must be tried anyway, the user is waiting
+    if (!answer && Date.now() < blockedUntil) throw blockedError();
     for (let i = 0; i < tries; i++) {
       const headers = { Authorization: 'Bot ' + TOKEN, 'User-Agent': 'DiscordBot (roblox-mic, 1.0)' };
       if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -74,6 +82,14 @@ module.exports = function attach(app, h) {
       const r = await fetch(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) });
       if (r.status === 429) {
         const j = await r.json().catch(() => ({}));
+        if (!Number(j.retry_after)) {
+          const s = Math.min(300, Math.max(30, Number(r.headers.get('retry-after')) || 60));
+          if (Date.now() >= blockedUntil) log('discord: address blocked, waiting', s, 's');
+          blockedUntil = Date.now() + s * 1000;
+          if (!answer || i >= 2) throw blockedError();
+          await sleep(500);
+          continue;
+        }
         last = 429; info = 'wait ' + j.retry_after;
         await sleep(Math.min(30, Number(j.retry_after) || 1) * 1000 + 100);
         continue;
@@ -200,7 +216,7 @@ module.exports = function attach(app, h) {
         let u;
         try { u = (await rest('GET', `/guilds/${D.guild}/members/${d}`)).user; } catch (e) { if (e.status !== 404) throw e; u = await rest('GET', `/users/${d}`); }
         users.set(d, { at: Date.now(), u: u.username, g: u.global_name || '' });
-      } catch (e) { if (e.status === 404) users.set(d, { at: Date.now(), u: '', g: '' }); else log('discord: user', e.message); }
+      } catch (e) { if (e.status === 404) users.set(d, { at: Date.now(), u: '', g: '' }); else if (!e.blocked) log('discord: user', e.message); }
     };
     const work = async () => { for (let d; (d = q.shift());) { await one(d); asking.delete(d); } };
     if (q.length) { const all = Promise.all([work(), work(), work(), work()]); for (const d of q) asking.set(d, all); for (const d of ids) if (!users.has(d) && !asking.has(d)) asking.set(d, all); }
@@ -257,7 +273,7 @@ module.exports = function attach(app, h) {
     { name: 'المربوطين', description: 'لائحة كل اللي رابطين حساباتهم بالماب مع بحث (للإدارة)', default_member_permissions: String(1n << 28n), options: [{ type: 3, name: 'بحث', description: 'اسم شخصية أو يوزر روبلوكس أو يوزر ديسكورد', required: false, max_length: 40 }] },
   ].map(c => ({ type: 1, contexts: [0], ...c }));
   // 40060 = Discord already took the first try, so it is fine
-  const reply = (i, type, data) => rest('POST', `/interactions/${i.id}/${i.token}/callback`, { type, data }).catch(e => { if (e.code !== 40060) throw e; });
+  const reply = async (i, type, data) => i.http ? i.http({ type, data }) : rest('POST', `/interactions/${i.id}/${i.token}/callback`, { type, data }).catch(e => { if (e.code !== 40060) throw e; });
   const say = (i, content) => reply(i, 4, { content, flags: 64, allowed_mentions: { parse: [] } });
   function link(i, raw) {
     const u = i.member.user;
@@ -280,11 +296,11 @@ module.exports = function attach(app, h) {
       if (!manager) return say(i, 'هذا الأمر للإدارة فقط');
       if (i.data.name === 'المربوطين') return showList(i, 4, 0, i.data.options && i.data.options[0] && i.data.options[0].value);
       if (i.data.name === 'لوحة-الربط') {
-        await rest('POST', `/channels/${i.channel_id}/messages`, {
+        // the panel is the answer itself, so nothing has to be sent to Discord
+        return reply(i, 4, {
           embeds: [{ title: '🔗 ربط حسابك بالماب', color: 0x793de6, description: '1. ادخل الماب واضغط **F1** ثم **ديسكورد**.\n2. انسخ الكود اللي يطلع لك.\n3. اضغط الزر تحت واكتب الكود.\n\nبعد الربط، أي رتبة تجيك هنا توصلك بالماب.' }],
           components: [{ type: 1, components: [{ type: 2, style: 1, label: 'ربط الحساب', emoji: { name: '🔗' }, custom_id: 'gov_link' }] }],
         });
-        return say(i, 'انرسلت اللوحة ✅');
       }
       if (i.data.name === 'انشاء-الرتب') {
         const job = build().catch(e => {
@@ -307,6 +323,45 @@ module.exports = function attach(app, h) {
     }
   }
 
+  // ---------- answers over HTTP ----------
+  // Discord calls POST /discord and the answer goes back in the same request: works even while our address is blocked
+  const key = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(PUBLIC_KEY, 'hex')]), format: 'der', type: 'spki' });
+  D.onHttp = (req, res) => {
+    const parts = [];
+    let size = 0, sent = false;
+    const send = (code, o) => { if (sent) return; sent = true; res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
+    req.on('error', () => {});
+    req.on('data', c => { size += c.length; if (size > 300000) { send(413, { error: 'big' }); req.destroy(); } else parts.push(c); });
+    req.on('end', async () => {
+      if (sent) return;
+      const raw = Buffer.concat(parts);
+      let i;
+      try {
+        const sig = Buffer.from(String(req.headers['x-signature-ed25519'] || ''), 'hex');
+        const ok = sig.length === 64 && crypto.verify(null, Buffer.concat([Buffer.from(String(req.headers['x-signature-timestamp'] || '')), raw]), key, sig);
+        if (!ok) return send(401, { error: 'signature' });
+        i = JSON.parse(raw);
+      } catch (e) { return send(401, { error: 'signature' }); }
+      if (i.type === 1) return send(200, { type: 1 });
+      i.http = o => send(200, o);
+      try {
+        if (!D.guild) return await say(i, 'البوت يشتغل الحين، جرب بعد ثواني.');
+        await onInteraction(i);
+      } catch (e) { log('discord: http', e.message); }
+      if (!sent) await say(i, 'صار خطأ، جرب مرة ثانية.');
+    });
+  };
+  // tells Discord to use the address above; tried again until it works. Until then the gateway is used as before
+  let hooked = false, hooking = false;
+  async function hook() {
+    const base = (process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '');
+    if (hooked || hooking || !base || !D.ready) return;
+    hooking = true;
+    try { await rest('PATCH', '/applications/@me', { interactions_endpoint_url: base + '/discord' }, undefined, 2); hooked = true; log('discord: answers over http are on'); } catch (e) { if (!e.blocked) log('discord: http setup', e.message); }
+    hooking = false;
+  }
+  setInterval(hook, 60000).unref();
+
   // ---------- gateway ----------
   let backoff = 3000, stopped = false;
   function pickGuild() {
@@ -315,16 +370,14 @@ module.exports = function attach(app, h) {
     if (!want && D.guilds.size > 1) log('discord: the bot is in more than one server, set DISCORD_GUILD');
     if (g === D.guild) return;
     D.guild = g; rolesP = null; members.clear();
-    if (g) rest('PUT', `/applications/${D.app}/guilds/${g}/commands`, COMMANDS).then(() => log('discord: commands ready')).catch(e => log('discord: commands', e.message));
+    if (g) rest('PUT', `/applications/${D.app}/guilds/${g}/commands`, COMMANDS).then(() => log('discord: commands ready')).catch(e => { log('discord: commands', e.message); if (e.blocked) setTimeout(() => { if (D.guild === g) { D.guild = null; pickGuild(); } }, 120000).unref(); });
   }
   async function connect() {
     let ws, beat = null, seq = null, acked = true;
     const again = () => { D.ready = false; if (stopped) return; setTimeout(connect, backoff + Math.random() * 1000); backoff = Math.min(backoff * 2, 60000); };
     try {
-      const g = await rest('GET', '/gateway/bot');
-      ws = new WS(g.url + '?v=10&encoding=json');
+      ws = new WS('wss://gateway.discord.gg/?v=10&encoding=json');
     } catch (e) {
-      if (e.status === 401) { stopped = true; log('discord: DISCORD_TOKEN is wrong'); return; }
       log('discord: connect', e.message);
       return again();
     }
@@ -345,6 +398,7 @@ module.exports = function attach(app, h) {
           D.app = p.d.application.id; D.user = p.d.user.id; D.guilds = new Set(p.d.guilds.map(x => x.id)); D.guild = null; D.ready = true;
           log('discord: online', p.d.user.username, 'servers', D.guilds.size);
           pickGuild();
+          hook();
         } else if (p.t === 'GUILD_CREATE') { D.guilds.add(p.d.id); pickGuild(); }
         else if (p.t === 'GUILD_DELETE' && !p.d.unavailable) { D.guilds.delete(p.d.id); pickGuild(); }
         else if (/^GUILD_ROLE_/.test(p.t)) rolesAt = 0;
@@ -402,7 +456,8 @@ module.exports = function attach(app, h) {
         const links = b.links && typeof b.links === 'object' ? Object.entries(b.links).slice(0, 120) : [];
         for (const [uid, x] of links) { const l = linked.get(uid); if (l && x && x.d === l.d) linked.delete(uid); }
         for (const u of Array.isArray(b.uids) ? b.uids.slice(0, 120) : []) { const l = linked.get(String(u)); if (l) { if (l.exp < now) linked.delete(String(u)); else out.linked[u] = { d: l.d, tag: l.tag }; } }
-        const t = await roles();
+        // no answer from Discord: linking still works, and the map keeps the ranks it has
+        const t = await roles().catch(e => { if (!e.blocked) log('discord: roles', e.message); return null; });
         const q = links.slice();
         const work = async () => {
           for (let x; (x = q.shift());) {
@@ -410,6 +465,7 @@ module.exports = function attach(app, h) {
             const d = uidOf(l && l.d);
             if (!uidOf(uid) || !d) continue;
             if (unlinked.has(d)) { out.unlinked.push(uid); unlinked.delete(d); continue; }
+            if (!t) continue;
             try {
               const m = await member(d);
               const r = best(m, t, l.s);
@@ -417,7 +473,7 @@ module.exports = function attach(app, h) {
               if (!r && l.s && !(t.rank[l.s] && t.rank[l.s][Number(l.g)])) continue;
               out.ranks[uid] = r || false;
               if (r && m) setRank(d, r, m, t).catch(e => log('discord: tidy', e.message));
-            } catch (e) { log('discord: member', e.message); } // no answer = the map keeps the rank
+            } catch (e) { if (!e.blocked) log('discord: member', e.message); } // no answer = the map keeps the rank
           }
         };
         await Promise.all([work(), work(), work(), work(), work()]);
