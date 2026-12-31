@@ -13,51 +13,29 @@ const PERMS = String((1n << 28n) | (1n << 10n) | (1n << 11n)); // manage roles, 
 
 // ranks, lowest first: the order must be the same as GovConfig.GRADES in the map
 const GRADES = {
-  police: ['جندي', 'جندي أول', 'عريف', 'وكيل رقيب', 'رقيب', 'رقيب أول', 'رئيس رقباء', 'ملازم', 'ملازم أول', 'نقيب', 'رائد', 'مقدم', 'عقيد', 'عميد', 'لواء', 'فريق', 'فريق أول'],
-  ems: ['مسعف', 'دكتور', 'نائب وزير الصحة', 'وزير الصحة'],
-  justice: ['محامي', 'مدعي عام', 'قاضي'],
+  police: ['مسؤول اعلانات الداخلية', 'مستجد', 'جندي', 'جندي اول', 'عريف', 'وكيل رقيب', 'رقيب', 'رقيب اول', 'رئيس رقباء', 'ملازم', 'ملازم اول', 'نقيب', 'رائد', 'مقدم', 'عقيد', 'عميد', 'لواء', 'فريق', 'فريق اول', 'جنرال', 'مسؤول شؤون الداخلية', 'نائب وزير الداخلية', 'وزير الداخلية'],
+  ems: ['مسعف', 'ممرض', 'دكتور', 'بروفيسور', 'جراح', 'مسؤول المسعفين', 'نائب وزير الصحة', 'وزير الصحة'],
+  justice: ['محامي تحت التدريب', 'محامي', 'محامي متمكن', 'محامي متمرس', 'محامي خبير', 'طالب كلية القضاة', 'قاضي', 'قاضي متمكن', 'قاضي متمرس', 'قاضي خبير', 'قاضي محترف', 'قاضي محكمة عليا', 'مستشار وزير العدل', 'نائب وزير العدل', 'وزير العدل'],
 };
+const VERSION = 2; // of the list above. A map server that still runs an older list must not read or change ranks
 const ORDER = ['police', 'ems', 'justice'];
-// what the bot creates, top to bottom
-const LAYOUT = [
-  { head: '━━━ 🛡️ وزارة الداخلية ━━━' },
-  { sector: 'police', name: 'TB | 🛡️ وزارة الداخلية', color: 0x2f6fe0, hoist: true },
-  { rank: ['police', 17], name: 'TB | ⚔️⭐⭐ فريق أول', color: 0xf1c40f },
-  { rank: ['police', 16], name: 'TB | ⚔️⭐ فريق', color: 0xe8b30c },
-  { rank: ['police', 15], name: 'TB | ⚔️ لواء', color: 0xd9a10a },
-  { rank: ['police', 14], name: 'TB | 👑⭐⭐⭐ عميد', color: 0xe74c3c },
-  { rank: ['police', 13], name: 'TB | 👑⭐⭐ عقيد', color: 0xd64333 },
-  { rank: ['police', 12], name: 'TB | 👑⭐ مقدم', color: 0xc43a2b },
-  { rank: ['police', 11], name: 'TB | 👑 رائد', color: 0xb13224 },
-  { rank: ['police', 10], name: 'TB | ⭐⭐⭐ نقيب', color: 0x9e2b1f },
-  { rank: ['police', 9], name: 'TB | ⭐⭐ ملازم أول', color: 0x2ecc71 },
-  { rank: ['police', 8], name: 'TB | ⭐ ملازم', color: 0x27ae60 },
-  { head: '━━━ 🎖️ الأفراد ━━━' },
-  { rank: ['police', 7], name: 'TB | 🎖️ رئيس رقباء', color: 0x8fa9c9 },
-  { rank: ['police', 6], name: 'TB | 🎖️ رقيب أول', color: 0x829dbf },
-  { rank: ['police', 5], name: 'TB | 🎖️ رقيب', color: 0x7591b5 },
-  { rank: ['police', 4], name: 'TB | 🔹 وكيل رقيب', color: 0x6985ab },
-  { rank: ['police', 3], name: 'TB | 🔹 عريف', color: 0x5d79a0 },
-  { rank: ['police', 2], name: 'TB | 🔹 جندي أول', color: 0x526d94 },
-  { rank: ['police', 1], name: 'TB | 🔹 جندي', color: 0x486288 },
-  { head: '━━━ 🚑 وزارة الصحة ━━━' },
-  { sector: 'ems', name: 'TB | 🚑 وزارة الصحة', color: 0xe13c46, hoist: true },
-  { rank: ['ems', 4], name: 'TB | 🏥 وزير الصحة', color: 0xff5964 },
-  { rank: ['ems', 3], name: 'TB | 🏥 نائب وزير الصحة', color: 0xf07178 },
-  { rank: ['ems', 2], name: 'TB | 🩺 دكتور', color: 0xf5a3a8 },
-  { rank: ['ems', 1], name: 'TB | 🚑 مسعف', color: 0xf9c6c9 },
-  { head: '━━━ ⚖️ وزارة العدل ━━━' },
-  { sector: 'justice', name: 'TB | ⚖️ وزارة العدل', color: 0xd6a032, hoist: true },
-  { rank: ['justice', 3], name: 'TB | 👨‍⚖️ قاضي', color: 0xe6bd62 },
-  { rank: ['justice', 2], name: 'TB | 📜 مدعي عام', color: 0xcfa45a },
-  { rank: ['justice', 1], name: 'TB | 💼 محامي', color: 0xb98f4c },
-];
+// everyone in a ministry gets this role next to his rank
+const SECTOR = { police: 'منسوبي وزارة الداخلية', ems: 'منسوبي وزارة الصحة', justice: 'منسوبي وزارة العدل' };
+// an extra job that can be held together with a rank: giving a rank never takes it away
+const SIDE = { police: [1], ems: [], justice: [] };
+// used by the command that creates missing roles, top to bottom
+const LOOK = { police: ['👮', 0x3498db], ems: ['🩺', 0xe91e63], justice: ['⚖️', 0x2e8b6f] };
+const LAYOUT = ['justice', 'ems', 'police'].flatMap(s => [
+  ...GRADES[s].map((n, i) => ({ rank: [s, i + 1], name: LOOK[s][0] + ' | 『' + n + '』', color: LOOK[s][1] })).reverse(),
+  { sector: s, name: LOOK[s][0] + ' | 『' + SECTOR[s] + '』', color: LOOK[s][1], hoist: true },
+]);
 
-// "TB | ⚔️⭐ فريق أول" -> "فريق اول": the symbols and colours can be changed freely in Discord
-const norm = s => String(s).split('|').pop().replace(/[^\u0621-\u064A ]/g, ' ').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/\s+/g, ' ').trim();
+// "👮 | 『فـريـق أول』" -> "فريق اول": symbols, colours, long letters and hidden marks do not matter
+const norm = s => String(s).split('|').pop().normalize('NFKC').replace(/[\u0610-\u061A\u0640\u064B-\u065F\u0670\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, '')
+  .replace(/[أإآٱ]/g, 'ا').replace(/ؤ/g, 'و').replace(/[ةہە]/g, 'ه').replace(/[ىی]/g, 'ي').replace(/ک/g, 'ك').replace(/[^\u0621-\u064A ]/g, ' ').replace(/\s+/g, ' ').trim();
 const byName = new Map();
 for (const s of ORDER) GRADES[s].forEach((n, i) => byName.set(norm(n), { s, g: i + 1 }));
-for (const x of LAYOUT) if (x.sector) byName.set(norm(x.name), { s: x.sector, g: 0 });
+for (const s of ORDER) byName.set(norm(SECTOR[s]), { s, g: 0 });
 
 module.exports = function attach(app, h) {
   const { authed, rate, log, str, uidOf } = h;
@@ -150,14 +128,31 @@ module.exports = function attach(app, h) {
       for (const r of list) {
         const x = !r.managed && byName.get(norm(r.name));
         if (!x) continue;
-        if (x.g === 0) { if (!table.sector[x.s]) { table.sector[x.s] = r.id; table.info.set(r.id, x); } }
-        else if (!table.rank[x.s][x.g]) { table.rank[x.s][x.g] = r.id; table.info.set(r.id, x); }
+        if (x.g === 0) { table.info.set(r.id, x); if (!table.sector[x.s]) table.sector[x.s] = r.id; }
+        else { table.info.set(r.id, x); if (!table.rank[x.s][x.g]) table.rank[x.s][x.g] = r.id; }
       }
       return table;
     });
     rolesP.catch(() => { rolesP = null; });
     return rolesP;
   }
+  let told = '';
+  async function report() {
+    const t = await roles(), miss = [], under = [];
+    const me = await ask(D.user).catch(() => null);
+    const top = me ? Math.max(0, ...t.list.filter(r => me.roles.includes(r.id)).map(r => r.position)) : Infinity;
+    let n = 0;
+    for (const x of LAYOUT) {
+      const id = x.sector ? t.sector[x.sector] : t.rank[x.rank[0]][x.rank[1]];
+      if (!id) { miss.push(norm(x.name)); continue; }
+      n++;
+      if (t.list.find(r => r.id === id).position >= top) under.push(norm(x.name));
+    }
+    const text = `${n}/${LAYOUT.length}` + (miss.length ? ' missing: ' + miss.join(', ') : '') + (under.length ? ' above the bot: ' + under.join(', ') : '') + (me ? '' : ' (bot position unknown)');
+    if (text !== told) { told = text; log('discord: ranks connected', text); }
+  }
+  let reportTimer = null;
+  const later = () => { clearTimeout(reportTimer); reportTimer = setTimeout(() => report().catch(e => log('discord: report', e.message)), 4000); if (reportTimer.unref) reportTimer.unref(); };
   const members = new Map(); // id -> { at, m }
   async function member(id, force) {
     const c = members.get(id);
@@ -182,7 +177,8 @@ module.exports = function attach(app, h) {
   }
   // keep only this rank (and its ministry role); every other role of the member stays as it is
   async function setRank(id, want, m, t) {
-    const keep = m.roles.filter(r => !t.info.has(r));
+    const side = r => { const x = t.info.get(r); return want && x.s === want.s && SIDE[x.s].includes(x.g); };
+    const keep = m.roles.filter(r => !t.info.has(r) || side(r));
     if (want) {
       const r = t.rank[want.s][want.g];
       if (!r) return false;
@@ -202,30 +198,32 @@ module.exports = function attach(app, h) {
     building = true;
     try {
       let t = await roles(true);
-      const names = new Set(t.list.map(r => r.name));
       const ids = [];
       let made = 0;
+      const fresh = new Set();
       for (const x of LAYOUT) {
-        let id = x.head ? (t.list.find(r => r.name === x.head) || {}).id : x.sector ? t.sector[x.sector] : t.rank[x.rank[0]][x.rank[1]];
-        if (!id && !(x.head && names.has(x.head))) {
-          const r = await rest('POST', `/guilds/${D.guild}/roles`, { name: x.head || x.name, permissions: '0', color: x.color || 0, hoist: !!x.hoist, mentionable: false }, 'ministry roles');
+        let id = x.sector ? t.sector[x.sector] : t.rank[x.rank[0]][x.rank[1]];
+        if (!id) {
+          const r = await rest('POST', `/guilds/${D.guild}/roles`, { name: x.name, permissions: '0', color: x.color || 0, hoist: !!x.hoist, mentionable: false }, 'ministry roles');
           id = r.id;
+          fresh.add(id);
           made++;
         }
         if (id) ids.push(id);
       }
-      // place the block just above the gangs roles, or under the bot when they are not found
+      // every new role goes right under the one before it in the list
       t = await roles(true);
       const me = await rest('GET', `/guilds/${D.guild}/members/${D.user}`);
       const topPos = Math.max(0, ...t.list.filter(r => me.roles.includes(r.id)).map(r => r.position));
       let moved = true;
       if (made) {
         const mine = t.list.filter(r => r.id !== D.guild && r.position < topPos); // high -> low
-        const block = ids.filter(i => mine.some(r => r.id === i));
-        const rest_ = mine.filter(r => !block.includes(r.id)).map(r => r.id);
-        const gang = mine.find(r => /gangs?\s*manager/i.test(r.name) && !block.includes(r.id));
-        const at = gang ? rest_.indexOf(gang.id) : 0;
-        rest_.splice(at, 0, ...block);
+        const rest_ = mine.filter(r => !fresh.has(r.id)).map(r => r.id);
+        ids.forEach((id, k) => {
+          if (!fresh.has(id) || !mine.some(r => r.id === id)) return;
+          const up = rest_.indexOf(ids[k - 1]), down = rest_.indexOf(ids[k + 1]);
+          rest_.splice(up >= 0 ? up + 1 : down >= 0 ? down : rest_.length, 0, id);
+        });
         const n = rest_.length;
         try { await rest('PATCH', `/guilds/${D.guild}/roles`, rest_.map((id, i) => ({ id, position: n - i })), 'ministry roles'); } catch (e) { moved = false; log('discord: positions', e.message); }
         await roles(true);
@@ -435,13 +433,14 @@ module.exports = function attach(app, h) {
           log('discord: online', p.d.user.username, 'servers', D.guilds.size);
           pickGuild();
           hook();
-        } else if (p.t === 'GUILD_CREATE') { D.guilds.add(p.d.id); if (Array.isArray(p.d.roles)) { gRoles.set(p.d.id, new Map(p.d.roles.map(r => [r.id, r]))); rolesAt = 0; } pickGuild(); }
+        } else if (p.t === 'GUILD_CREATE') { D.guilds.add(p.d.id); if (Array.isArray(p.d.roles)) { gRoles.set(p.d.id, new Map(p.d.roles.map(r => [r.id, r]))); rolesAt = 0; } pickGuild(); later(); }
         else if (p.t === 'GUILD_MEMBERS_CHUNK') onChunk(p.d);
         else if (p.t === 'GUILD_DELETE' && !p.d.unavailable) { D.guilds.delete(p.d.id); pickGuild(); }
         else if (/^GUILD_ROLE_/.test(p.t)) {
           rolesAt = 0;
           const g = gRoles.get(p.d.guild_id);
           if (g) { if (p.t === 'GUILD_ROLE_DELETE') g.delete(p.d.role_id); else if (p.d.role) g.set(p.d.role.id, p.d.role); }
+          later();
         }
         else if (p.t === 'INTERACTION_CREATE') onInteraction(p.d).catch(e => log('discord: interaction', e.message));
       }
@@ -483,7 +482,9 @@ module.exports = function attach(app, h) {
         return res.json({ ok: true, on, dir: dirReady, count: dir.size });
       }
       if (!on) return res.json({ ok: true, on: false });
+      const old = b.v !== VERSION;
       if (b.action === 'set') {
+        if (old) return res.json({ ok: true, on: true, done: false });
         const d = uidOf(b.d), s = ORDER.includes(b.s) ? b.s : null, g = Number(b.g) || 0;
         if (!d || (s && !GRADES[s][g - 1])) return res.status(400).json({ error: 'bad' });
         const t = await roles(), m = await member(d, true);
@@ -499,7 +500,7 @@ module.exports = function attach(app, h) {
         for (const [uid, x] of links) { const l = linked.get(uid); if (l && x && x.d === l.d) linked.delete(uid); }
         for (const u of Array.isArray(b.uids) ? b.uids.slice(0, 120) : []) { const l = linked.get(String(u)); if (l) { if (l.exp < now) linked.delete(String(u)); else out.linked[u] = { d: l.d, tag: l.tag }; } }
         // no answer from Discord: linking still works, and the map keeps the ranks it has
-        const t = await roles().catch(e => { if (!e.blocked) log('discord: roles', e.message); return null; });
+        const t = old ? null : await roles().catch(e => { if (!e.blocked) log('discord: roles', e.message); return null; });
         const q = links.slice();
         // all at once, so many players still need only one question
         if (t) await Promise.all(links.map(([, l]) => { const d = uidOf(l && l.d); return d && !unlinked.has(d) ? member(d).catch(() => {}) : null; }));
